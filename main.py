@@ -1,18 +1,19 @@
-"""一起听歌 · 网易云音乐同步工作台 (astrbot_plugin_music_together)
+"""一起听歌 · 多平台同步工作台 (网易云音乐 / QQ音乐) (astrbot_plugin_music_together)
 
 功能一览：
 1. 独立端口 FastAPI + WebSocket 网页播放器（默认 7230）：
-   - 封面动态氛围背景、实时滚动歌词（点击歌词跳转）、搜歌选歌、网易云扫码/Cookie登录
-   - 每日推荐、私人漫游、相似歌曲推荐电台，以及队列播完自动续播推荐歌曲
-   - 后端音频流代理（自动带 Referer 与 Range 分片支持，解决浏览器跨域与拖动进度条问题）
+   - 支持自由切换「网易云音乐」与「QQ音乐」，自动记住上次使用的平台，进入时默认恢复上次平台
+   - 封面动态氛围背景、实时滚动歌词（点击歌词跳转）、搜歌选歌、双平台独立扫码/Cookie 登录
+   - 每日推荐/每日30首、私人漫游/猜你喜欢、相似歌曲推荐电台，以及队列播完自动续播推荐歌曲
+   - 后端音频流代理（按平台自动带 Referer 与 Range 分片支持，解决浏览器跨域与拖动进度条问题）
 2. 实时上下文注入（@filter.on_llm_request）：
-   - 在私聊对话里自动注入当前播放曲目、进度、当前唱到的前后几句歌词与待播队列
+   - 在私聊对话里自动注入当前平台、当前播放曲目、进度、当前唱到的前后几句歌词与待播队列
 3. 完整 LLM 工具链：
-   - music_together_status: 查看实时播放进度、完整/当前歌词、队列与房间网页地址
-   - music_together_search: 搜索网易云歌曲并返回候选列表
+   - music_together_status: 查看实时平台、播放进度、完整/当前歌词、队列与房间网页地址
+   - music_together_search: 在当前或指定平台搜索歌曲并返回候选列表
    - music_together_play: 按歌名或歌曲 ID 点歌播放（立即播放 / 插播下一首 / 加入队列）
-   - music_together_control: 暂停/继续、切歌（上一首/下一首/指定序号）、调进度、切换循环模式与自动推荐续播
-   - music_together_recommend: 开启私人漫游 / 每日推荐 / 相似歌曲漫游，或追加推荐到队列，或查看/播放个人歌单
+   - music_together_control: 切换平台、暂停/继续、切歌（上一首/下一首/指定序号）、调进度、切换音质、切换循环模式与自动推荐续播
+   - music_together_recommend: 开启私人漫游(猜你喜欢) / 每日推荐(每日30首) / 相似歌曲漫游，或追加推荐到队列，或查看/播放个人歌单
 """
 from __future__ import annotations
 
@@ -46,7 +47,12 @@ try:
 except ImportError as exc:
     raise ImportError("请确认已安装依赖: pip install fastapi uvicorn aiohttp pycryptodome qrcode pillow") from exc
 
-from .music_service import MusicRoomService, format_mmss
+from .music_service import (
+    PLATFORM_LABELS,
+    MusicRoomService,
+    format_mmss,
+    normalize_platform,
+)
 from .netease_client import QUALITY_LABELS, normalize_quality_level
 
 PLUGIN_NAME = "astrbot_plugin_music_together"
@@ -73,8 +79,8 @@ def _const_eq(a: str, b: str) -> bool:
 @register(
     PLUGIN_NAME,
     "jjf1126",
-    "网易云一起听歌独立网页与同步工具：实时歌词滚动、搜歌选歌、每日推荐/私人漫游自动续播与 AI 实时感知切歌",
-    "1.0.0",
+    "网易云/QQ音乐双平台一起听歌独立网页与同步工具：自由切换并记住上次平台、实时歌词滚动、搜歌选歌、每日推荐/私人漫游自动续播与 AI 实时感知切歌",
+    "1.1.0",
     "https://github.com/jjf1126/astrbot_plugin_music_together",
 )
 class MusicTogetherPlugin(Star):
@@ -98,6 +104,7 @@ class MusicTogetherPlugin(Star):
             default_quality=normalize_quality_level(self.config.get("default_quality", "lossless"), default="lossless"),
             auto_recommend_enabled=bool(self.config.get("auto_recommend_enabled", True)),
             import_cookie_from_link_parser=bool(self.config.get("import_cookie_from_link_parser", True)),
+            default_platform=normalize_platform(self.config.get("default_platform", "netease"), default="netease"),
         )
 
         self.app = self._create_fastapi_app()
@@ -115,7 +122,7 @@ class MusicTogetherPlugin(Star):
             self._init_task = None
 
         logger.info(
-            f"[MusicTogether] 一起听歌插件初始化完成 | 端口: {self.web_port} | 数据目录: {self.data_dir}"
+            f"[MusicTogether] 一起听歌插件初始化完成 | 端口: {self.web_port} | 默认平台: {self.room.platform_label} | 数据目录: {self.data_dir}"
         )
 
     # ================= 配置管理 =================
@@ -131,6 +138,7 @@ class MusicTogetherPlugin(Star):
             "auto_inject_context": True,
             "inject_when_paused": True,
             "private_chat_only_inject": True,
+            "default_platform": "netease",
             "default_quality": "lossless",
             "auto_recommend_enabled": True,
             "import_cookie_from_link_parser": True,
@@ -179,6 +187,7 @@ class MusicTogetherPlugin(Star):
             "auto_inject_context": bool(self.config.get("auto_inject_context", True)),
             "inject_when_paused": bool(self.config.get("inject_when_paused", True)),
             "private_chat_only_inject": bool(self.config.get("private_chat_only_inject", True)),
+            "default_platform": self.room.platform,
             "default_quality": normalize_quality_level(self.room.default_quality, default="lossless"),
             "auto_recommend_enabled": bool(self.config.get("auto_recommend_enabled", True)),
             "room": self.room.build_snapshot(include_lyrics=False),
@@ -204,7 +213,7 @@ class MusicTogetherPlugin(Star):
     # ================= FastAPI 独立播放器服务 =================
 
     def _create_fastapi_app(self) -> FastAPI:
-        app = FastAPI(title="AstrBot Music Together (NetEase)")
+        app = FastAPI(title="AstrBot Music Together (NetEase / QQ Music)")
 
         @app.middleware("http")
         async def auth_middleware(request: Request, call_next):
@@ -220,7 +229,13 @@ class MusicTogetherPlugin(Star):
 
         @app.get("/health")
         async def health():
-            return {"ok": True, "port": self.web_port, "logged_in": self.room.logged_in}
+            return {
+                "ok": True,
+                "port": self.web_port,
+                "platform": self.room.platform,
+                "platform_label": self.room.platform_label,
+                "logged_in": self.room.logged_in,
+            }
 
         @app.get("/", response_class=HTMLResponse)
         async def index():
@@ -232,6 +247,15 @@ class MusicTogetherPlugin(Star):
         async def api_state():
             return JSONResponse(self.room.build_snapshot(include_lyrics=True))
 
+        @app.post("/api/platform")
+        async def api_switch_platform(request: Request):
+            body = await request.json()
+            plat = str((body or {}).get("platform") or "").strip()
+            res = await self.room.switch_platform(plat, actor="网页端")
+            if res.get("ok") and res.get("platform"):
+                self._persist_updates({"default_platform": res["platform"]})
+            return res
+
         @app.get("/api/llm-preview")
         async def api_llm_preview():
             inject_enabled = bool(self.config.get("auto_inject_context", True))
@@ -241,6 +265,8 @@ class MusicTogetherPlugin(Star):
             return JSONResponse(
                 {
                     "ok": True,
+                    "platform": self.room.platform,
+                    "platform_label": self.room.platform_label,
                     "inject_enabled": inject_enabled,
                     "inject_when_paused": inject_when_paused,
                     "private_chat_only_inject": private_only,
@@ -253,12 +279,18 @@ class MusicTogetherPlugin(Star):
         @app.get("/api/search")
         async def api_search(q: str = "", limit: int = 25):
             songs = await self.room.client.search_songs(q, limit=limit)
-            return {"ok": True, "query": q, "songs": songs}
+            return {"ok": True, "platform": self.room.platform, "query": q, "songs": songs}
 
         @app.get("/api/discover")
         async def api_discover():
             daily = await self.room.client.get_daily_recommend()
-            return {"ok": True, "logged_in": self.room.logged_in, "daily": daily}
+            return {
+                "ok": True,
+                "platform": self.room.platform,
+                "platform_label": self.room.platform_label,
+                "logged_in": self.room.logged_in,
+                "daily": daily,
+            }
 
         @app.get("/api/playlists")
         async def api_playlists():
@@ -268,7 +300,13 @@ class MusicTogetherPlugin(Star):
             rec = await self.room.client.get_recommend_playlists(limit=12)
             seen = {p["id"] for p in mine}
             merged = mine + [p for p in rec if p["id"] not in seen]
-            return {"ok": True, "logged_in": self.room.logged_in, "playlists": merged}
+            return {
+                "ok": True,
+                "platform": self.room.platform,
+                "platform_label": self.room.platform_label,
+                "logged_in": self.room.logged_in,
+                "playlists": merged,
+            }
 
         @app.get("/api/playlist/{playlist_id}")
         async def api_playlist_detail(
@@ -283,7 +321,7 @@ class MusicTogetherPlugin(Star):
                 offset=offset,
                 all_tracks=all_tracks,
             )
-            return {"ok": True, **data}
+            return {"ok": True, "platform": self.room.platform, **data}
 
         @app.post("/api/playlist/{playlist_id}/play")
         async def api_playlist_play_all(playlist_id: str, request: Request):
@@ -402,41 +440,57 @@ class MusicTogetherPlugin(Star):
             body = await request.json()
             return await self.room.client.like_song(str(body.get("song_id") or ""), like=bool(body.get("like", True)))
 
-        # ---- 网易云扫码 / Cookie 登录 ----
+        # ---- 双平台扫码 / Cookie 登录 ----
 
         @app.post("/api/auth/qr/create")
-        async def api_qr_create():
-            return await self.room.client.qr_create()
+        async def api_qr_create(request: Request):
+            body = await request.json() if request.headers.get("content-length") not in (None, "0") else {}
+            plat = normalize_platform((body or {}).get("platform"), default=self.room.platform)
+            res = await self.room.get_client(plat).qr_create()
+            res["platform"] = plat
+            res["platform_label"] = PLATFORM_LABELS.get(plat, plat)
+            return res
 
         @app.get("/api/auth/qr/check")
-        async def api_qr_check(key: str = ""):
-            res = await self.room.client.qr_check(key)
+        async def api_qr_check(key: str = "", platform: str = ""):
+            plat = normalize_platform(platform, default=self.room.platform) if platform else self.room.platform
+            res = await self.room.get_client(plat).qr_check(key)
             if res.get("logged_in"):
-                await self.room.refresh_account()
+                await self.room.refresh_account(platform=plat)
+            res["platform"] = plat
             return res
 
         @app.post("/api/auth/cookie")
         async def api_auth_cookie(request: Request):
             body = await request.json()
-            return await self.room.set_cookie_and_verify(str(body.get("cookie") or ""))
+            plat = normalize_platform((body or {}).get("platform"), default=self.room.platform)
+            return await self.room.set_cookie_and_verify(str(body.get("cookie") or ""), platform=plat)
 
         @app.post("/api/auth/logout")
-        async def api_auth_logout():
-            return await self.room.logout()
+        async def api_auth_logout(request: Request):
+            body = await request.json() if request.headers.get("content-length") not in (None, "0") else {}
+            plat = normalize_platform((body or {}).get("platform"), default=self.room.platform)
+            return await self.room.logout(platform=plat)
 
-        # ---- 音频流代理（支持 Range 拖动进度条） ----
+        # ---- 音频流代理（按平台自动设置 Referer，支持 Range 拖动进度条） ----
 
         @app.get("/api/stream/{song_id}")
-        async def api_stream(song_id: str, request: Request, quality: str = ""):
+        async def api_stream(song_id: str, request: Request, quality: str = "", platform: str = ""):
+            plat = normalize_platform(platform, default=self.room.platform) if platform else self.room.platform
+            client = self.room.get_client(plat)
             req_level = normalize_quality_level(quality, default=self.room.default_quality) if quality else self.room.default_quality
-            info = await self.room.client.get_song_url(song_id, level=req_level, auto_downgrade=True)
+            info = await client.get_song_url(song_id, level=req_level, auto_downgrade=True)
             audio_url = str(info.get("url") or "")
             if not audio_url:
-                raise HTTPException(status_code=404, detail="无法获取该歌曲音频地址")
+                raise HTTPException(
+                    status_code=404,
+                    detail=str(info.get("error") or "无法获取该歌曲音频地址"),
+                )
 
+            referer = getattr(client, "STREAM_REFERER", "https://y.qq.com/" if plat == "qq" else "https://music.163.com/")
             upstream_headers = {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/128.0.0.0 Safari/537.36",
-                "Referer": "https://music.163.com/",
+                "Referer": referer,
             }
             range_hdr = request.headers.get("range")
             if range_hdr:
@@ -502,6 +556,7 @@ class MusicTogetherPlugin(Star):
                             duration_sec=msg.get("duration_sec"),
                             is_playing=msg.get("is_playing"),
                             song_id=msg.get("song_id"),
+                            platform=msg.get("platform"),
                         )
                     elif mtype == "ping":
                         await ws.send_json({"type": "pong"})
@@ -541,11 +596,11 @@ class MusicTogetherPlugin(Star):
             return
         req.system_prompt = f"{current_sys}\n\n{block}".strip()
 
-    # ================= LLM 工具：实时读进度/歌词 + 搜歌/点歌/切歌/推荐 =================
+    # ================= LLM 工具：实时读进度/歌词 + 切平台/搜歌/点歌/切歌/推荐 =================
 
     @filter.llm_tool(name="music_together_status")
     async def tool_music_status(self, event: AstrMessageEvent, include_full_lyrics: bool = False) -> str:
-        """查询当前「一起听歌」网易云同步播放器的实时状态：当前歌曲、精确播放进度、正在唱到的歌词、待播队列、自动推荐状态和听歌网页链接。
+        """查询当前「一起听歌」同步播放器（支持网易云音乐 / QQ音乐）的实时状态：当前平台、当前歌曲、精确播放进度、正在唱到的歌词、待播队列、自动推荐状态和听歌网页链接。
 
         Args:
             include_full_lyrics(boolean): 是否返回整首歌的完整歌词文本（默认 false，仅返回当前进度前后歌词）
@@ -553,13 +608,15 @@ class MusicTogetherPlugin(Star):
         snap = self.room.build_snapshot(include_lyrics=False)
         track = snap.get("current_track")
         url = self._get_player_url()
+        plat_label = snap.get("platform_label") or self.room.platform_label
         login_desc = (
-            f"已登录网易云：{snap['profile']['nickname']}"
+            f"已登录{plat_label}：{snap['profile']['nickname']}"
             if snap.get("logged_in") and snap.get("profile")
-            else "未登录网易云（可在网页右上角扫码登录）"
+            else f"未登录{plat_label}（可在网页右上角扫码或粘贴 Cookie 登录）"
         )
         lines = [
             f"一起听歌网页：{url}",
+            f"当前平台：{plat_label}（支持在网易云音乐 / QQ音乐间自由切换）",
             f"账号状态：{login_desc} ｜ 网页在线端：{snap.get('online_clients', 0)}",
             f"播放模式：{snap.get('play_mode')} ｜ 首选音质：{snap.get('quality_label', snap.get('quality'))}（实际：{(snap.get('stream_meta') or {}).get('level_label') or (snap.get('stream_meta') or {}).get('level') or '-'}） ｜ 自动推荐续播：{'开启' if snap.get('auto_recommend') else '关闭'}（来源：{snap.get('recommend_source')}）",
         ]
@@ -605,17 +662,26 @@ class MusicTogetherPlugin(Star):
         return "\n".join(lines)
 
     @filter.llm_tool(name="music_together_search")
-    async def tool_music_search(self, event: AstrMessageEvent, query: str, limit: int = 8) -> str:
-        """在网易云音乐中搜索歌曲，返回带歌曲 ID、歌手和专辑的候选列表，方便你挑选并调用 music_together_play 播放。
+    async def tool_music_search(
+        self,
+        event: AstrMessageEvent,
+        query: str,
+        limit: int = 8,
+        platform: str = "",
+    ) -> str:
+        """在当前平台（或指定平台：netease/qq）搜索歌曲，返回带歌曲 ID、歌手和专辑的候选列表，方便你挑选并调用 music_together_play 播放。
 
         Args:
             query(string): 搜索关键词（歌名、歌手名或歌词片段）
             limit(number): 返回条数，默认 8，最大 15
+            platform(string): 可选平台：netease（网易云）/ qq（QQ音乐）；留空默认使用当前激活平台
         """
-        songs = await self.room.client.search_songs(query, limit=max(1, min(15, int(limit or 8))))
+        plat = normalize_platform(platform, default=self.room.platform) if platform else self.room.platform
+        plat_label = PLATFORM_LABELS.get(plat, plat)
+        songs = await self.room.get_client(plat).search_songs(query, limit=max(1, min(15, int(limit or 8))))
         if not songs:
-            return f"在网易云没有搜到和「{query}」相关的歌曲。"
-        rows = [f"网易云搜索「{query}」结果（共 {len(songs)} 首）："]
+            return f"在{plat_label}没有搜到和「{query}」相关的歌曲。"
+        rows = [f"{plat_label}搜索「{query}」结果（共 {len(songs)} 首）："]
         for i, s in enumerate(songs, 1):
             vip = " [VIP]" if s.get("vip") else ""
             dur = format_mmss(s.get("duration_sec", 0))
@@ -629,38 +695,46 @@ class MusicTogetherPlugin(Star):
         query: str = "",
         song_id: str = "",
         mode: str = "now",
+        platform: str = "",
     ) -> str:
-        """在「一起听歌」网易云网页中点歌并实时同步给网页端播放。支持传歌曲 ID 或直接传歌名/歌手自动搜索首条命中播放。
+        """在「一起听歌」网页中点歌并实时同步给网页端播放。支持网易云音乐与 QQ 音乐；若传入 platform 会自动先切到该平台并记住。
 
         Args:
             query(string): 歌名或“歌名 歌手”，当未传 song_id 时自动搜索并选最匹配的歌曲
-            song_id(string): 可选，网易云歌曲 ID（从 music_together_search 获取）
+            song_id(string): 可选，歌曲 ID（从 music_together_search 获取）
             mode(string): 播放方式：now（立即切到这首播放，默认）/ next（插播到下一首）/ append（加入队列末尾）
+            platform(string): 可选平台：netease（网易云）/ qq（QQ音乐）；留空使用当前平台
         """
+        if str(platform or "").strip():
+            target_p = normalize_platform(platform, default="")
+            if target_p and target_p != self.room.platform:
+                await self.room.switch_platform(target_p, actor="AI助手")
+                self._persist_updates({"default_platform": target_p})
+
         track: dict[str, Any] | None = None
         sid = str(song_id or "").strip()
-        if sid.isdigit():
+        if sid:
             details = await self.room.client.get_song_detail([sid])
             track = details[0] if details else None
         if track is None and str(query or "").strip():
             songs = await self.room.client.search_songs(query, limit=5)
             track = songs[0] if songs else None
         if track is None:
-            return f"没找到可播放的歌曲（query={query!r}, song_id={song_id!r}）。"
+            return f"在{self.room.platform_label}没找到可播放的歌曲（query={query!r}, song_id={song_id!r}）。"
 
         mode_norm = str(mode or "now").strip().lower()
         if mode_norm in ("next", "append"):
-            res = await self.room.enqueue_tracks([track], play_next=(mode_norm == "next"), actor="AI")
+            res = await self.room.enqueue_tracks([track], play_next=(mode_norm == "next"), actor="AI助手")
             if res.get("auto_started"):
-                return f"已为你点播《{track['name']}》 - {track['artist']}（song_id={track['id']}），网页端已同步开始播放。"
+                return f"已在{self.room.platform_label}点播《{track['name']}》 - {track['artist']}（song_id={track['id']}），网页端已同步开始播放。"
             pos_desc = "下一首插播" if mode_norm == "next" else "队列末尾"
-            return f"已把《{track['name']}》 - {track['artist']} 加入{pos_desc}（当前队列共 {res.get('queue_len')} 首）。"
+            return f"已把《{track['name']}》 - {track['artist']} 加入{self.room.platform_label}{pos_desc}（当前队列共 {res.get('queue_len')} 首）。"
 
-        res = await self.room.play_track(track, actor="AI")
+        res = await self.room.play_track(track, actor="AI助手")
         if not res.get("ok"):
             return f"切歌失败：{res.get('error')}"
         return (
-            f"已切到《{track['name']}》 - {track['artist']}（song_id={track['id']}），"
+            f"已在{self.room.platform_label}切到《{track['name']}》 - {track['artist']}（song_id={track['id']}），"
             f"网页端正在实时同步播放并加载滚动歌词。"
         )
 
@@ -671,31 +745,37 @@ class MusicTogetherPlugin(Star):
         action: str,
         value: str = "",
     ) -> str:
-        """控制「一起听歌」网易云播放器：暂停、继续、上一首、下一首、切到队列指定序号、调整播放进度、切换音质、切换循环模式或开关自动推荐续播。
+        """控制「一起听歌」播放器：切换音乐平台(platform)、暂停、继续、上一首、下一首、切到队列指定序号、调整播放进度、切换音质、切换循环模式或开关自动推荐续播。
 
         Args:
-            action(string): 操作类型：play / pause / next / prev / play_index / seek / quality / play_mode / auto_recommend / remove / clear_queue
-            value(string): 可选参数：play_index 或 remove 时填队列索引（0起）；seek 时填秒数或 mm:ss；quality 填 jymaster/hires/lossless/exhigh/higher/standard；play_mode 填 sequence/repeat_one/shuffle；auto_recommend 填 on/off
+            action(string): 操作类型：platform / play / pause / next / prev / play_index / seek / quality / play_mode / auto_recommend / remove / clear_queue
+            value(string): 可选参数：platform 时填 netease 或 qq；play_index 或 remove 时填队列索引（0起）；seek 时填秒数或 mm:ss；quality 填 jymaster/hires/lossless/exhigh/higher/standard；play_mode 填 sequence/repeat_one/shuffle；auto_recommend 填 on/off
         """
         act = str(action or "").strip().lower()
         val = str(value or "").strip().lower()
 
+        if act == "platform":
+            res = await self.room.switch_platform(val, actor="AI助手")
+            if not res.get("ok"):
+                return str(res.get("error") or "切换平台失败")
+            self._persist_updates({"default_platform": res["platform"]})
+            return f"已切换到 {res['platform_label']}，并设为下次打开时的默认平台。"
         if act == "play":
-            res = await self.room.set_playing(True, actor="AI")
+            res = await self.room.set_playing(True, actor="AI助手")
             cur = self.room.current_track
             return f"已继续播放《{cur['name']}》 - {cur['artist']}。" if res.get("ok") and cur else f"操作失败：{res.get('error')}"
         if act == "pause":
-            await self.room.set_playing(False, actor="AI")
+            await self.room.set_playing(False, actor="AI助手")
             return "已暂停播放，网页端已同步暂停。"
         if act == "next":
-            res = await self.room.next_track(actor="AI")
+            res = await self.room.next_track(actor="AI助手")
             cur = self.room.current_track
             if not res.get("ok") or not cur:
                 return f"切下一首失败：{res.get('error')}"
             extra = f"（顺便自动补入了 {res['appended_recommend']} 首推荐歌曲）" if res.get("appended_recommend") else ""
             return f"已切到下一首：《{cur['name']}》 - {cur['artist']}{extra}。"
         if act == "prev":
-            res = await self.room.prev_track(actor="AI")
+            res = await self.room.prev_track(actor="AI助手")
             cur = self.room.current_track
             return f"已切回上一首：《{cur['name']}》 - {cur['artist']}。" if res.get("ok") and cur else f"切上一首失败：{res.get('error')}"
         if act == "play_index":
@@ -703,7 +783,7 @@ class MusicTogetherPlugin(Star):
                 idx = int(val)
             except ValueError:
                 return "play_index 需要传入数字索引（从 0 开始）。"
-            res = await self.room.play_index(idx, actor="AI")
+            res = await self.room.play_index(idx, actor="AI助手")
             cur = self.room.current_track
             return f"已切到队列第 {idx + 1} 首：《{cur['name']}》 - {cur['artist']}。" if res.get("ok") and cur else f"切换失败：{res.get('error')}"
         if act == "seek":
@@ -716,13 +796,13 @@ class MusicTogetherPlugin(Star):
                     sec = float(val)
             except ValueError:
                 return "seek 参数格式应为秒数（如 90）或 mm:ss（如 01:30）。"
-            res = await self.room.seek(sec, actor="AI")
+            res = await self.room.seek(sec, actor="AI助手")
             return f"已将进度调整到 {format_mmss(res.get('position_sec', sec))}。"
         if act == "quality":
             q = normalize_quality_level(val, default="")
             if not q:
                 return "quality 支持：jymaster（超清母带）、hires（Hi-Res）、lossless（SQ无损）、exhigh（极高）、higher（较高）、standard（标准）。"
-            res = await self.room.set_modes(quality=q, actor="AI")
+            res = await self.room.set_modes(quality=q, actor="AI助手")
             self._persist_updates({"default_quality": q})
             meta = res.get("stream_meta") or {}
             actual = meta.get("level_label") or QUALITY_LABELS.get(str(meta.get("level") or ""), "")
@@ -731,21 +811,21 @@ class MusicTogetherPlugin(Star):
         if act == "play_mode":
             if val not in ("sequence", "repeat_one", "shuffle"):
                 return "play_mode 仅支持 sequence（顺序）、repeat_one（单曲循环）、shuffle（随机）。"
-            await self.room.set_modes(play_mode=val, actor="AI")
+            await self.room.set_modes(play_mode=val, actor="AI助手")
             return f"播放模式已切换为 {val}。"
         if act == "auto_recommend":
             flag = val in ("1", "true", "on", "yes", "开启", "开")
-            await self.room.set_modes(auto_recommend=flag, actor="AI")
+            await self.room.set_modes(auto_recommend=flag, actor="AI助手")
             return f"队列播完自动推荐续播已{'开启' if flag else '关闭'}。"
         if act == "remove":
             try:
                 idx = int(val)
             except ValueError:
                 return "remove 需要传入数字索引（从 0 开始）。"
-            res = await self.room.remove_from_queue(idx, actor="AI")
+            res = await self.room.remove_from_queue(idx, actor="AI助手")
             return f"已从队列移除《{res['removed']['name']}》。" if res.get("ok") else f"移除失败：{res.get('error')}"
         if act == "clear_queue":
-            await self.room.clear_queue(keep_current=True, actor="AI")
+            await self.room.clear_queue(keep_current=True, actor="AI助手")
             return "已保留当前曲目并清空队列里的其余歌曲。"
         return f"不支持的操作类型: {action}"
 
@@ -756,28 +836,34 @@ class MusicTogetherPlugin(Star):
         action: str = "fm",
         playlist_id: str = "",
     ) -> str:
-        """开启网易云自动推荐播放或操作个人歌单：私人漫游(fm)、每日推荐(daily)、按当前歌相似漫游(simi)、追加几首推荐到队列(append)、列出歌单(list_playlists)或播放指定歌单(play_playlist)。
+        """开启当前平台（网易云音乐 / QQ音乐）的自动推荐播放或操作个人歌单：私人漫游/猜你喜欢(fm)、每日推荐/每日30首(daily)、按当前歌相似漫游(simi)、追加几首推荐到队列(append)、列出歌单(list_playlists)或播放指定歌单(play_playlist)。
 
         Args:
             action(string): fm / daily / simi / append / list_playlists / play_playlist
             playlist_id(string): action=play_playlist 时传入歌单 ID
         """
         act = str(action or "fm").strip().lower()
+        plat_label = self.room.platform_label
         if act in ("fm", "daily", "simi"):
-            res = await self.room.start_recommend_radio(mode=act, actor="AI", replace_queue=True)
+            res = await self.room.start_recommend_radio(mode=act, actor="AI助手", replace_queue=True)
             if not res.get("ok"):
                 return f"开启推荐失败：{res.get('error')}"
             cur = self.room.current_track or {}
+            mode_name = (
+                ("每日30首" if self.room.platform == "qq" else "每日推荐")
+                if act == "daily"
+                else ("相似漫游" if act == "simi" else ("猜你喜欢电台" if self.room.platform == "qq" else "私人漫游"))
+            )
             return (
-                f"已开启网易云{'每日推荐' if act == 'daily' else ('相似漫游' if act == 'simi' else '私人漫游')}，"
+                f"已开启{plat_label}{mode_name}，"
                 f"当前正在播放《{cur.get('name')}》 - {cur.get('artist')}，队列共 {len(self.room.queue)} 首，播完会自动继续补推荐歌。"
             )
         if act == "append":
             seed = str((self.room.current_track or {}).get("id") or "")
             rec = await self.room._fetch_auto_recommend_batch(seed_song_id=seed, limit=6)
-            res = await self.room.enqueue_tracks(rec, play_next=False, actor="AI")
+            res = await self.room.enqueue_tracks(rec, play_next=False, actor="AI助手")
             names = "、".join(f"《{t['name']}》" for t in rec[:6])
-            return f"已往队列补入 {res.get('added', 0)} 首推荐歌曲：{names}。"
+            return f"已往{plat_label}队列补入 {res.get('added', 0)} 首推荐歌曲：{names}。"
         if act == "list_playlists":
             pls: list[dict[str, Any]] = []
             if self.room.logged_in and self.room.profile:
@@ -785,8 +871,8 @@ class MusicTogetherPlugin(Star):
             if not pls:
                 pls = await self.room.client.get_recommend_playlists(limit=10)
             if not pls:
-                return "暂时没有读取到歌单。"
-            lines = ["可用网易云歌单："]
+                return f"暂时没有读取到{plat_label}歌单。"
+            lines = [f"可用{plat_label}歌单："]
             for p in pls[:15]:
                 lines.append(f"- {p['name']}（{p['track_count']} 首） | playlist_id={p['id']}")
             return "\n".join(lines)
@@ -794,14 +880,14 @@ class MusicTogetherPlugin(Star):
             pid = str(playlist_id or "").strip()
             if not pid.isdigit():
                 return "请先通过 list_playlists 获取有效的数字 playlist_id。"
-            res = await self.room.play_playlist_all(pid, actor="AI")
+            res = await self.room.play_playlist_all(pid, actor="AI助手")
             if not res.get("ok"):
                 return f"歌单 {pid} 播放失败：{res.get('error') or '没有读取到可播放歌曲'}"
             pl = res.get("playlist") or {}
             cur = res.get("current_track") or {}
             loaded = int(res.get("loaded_count") or len(self.room.queue))
             return (
-                f"已开始播放歌单《{pl.get('name', pid)}》（全部共载入 {loaded} 首），"
+                f"已在{plat_label}开始播放歌单《{pl.get('name', pid)}》（全部共载入 {loaded} 首），"
                 f"首曲为《{cur.get('name', '')}》 - {cur.get('artist', '')}。"
             )
         return f"不支持的推荐操作: {action}"
@@ -845,6 +931,12 @@ class MusicTogetherPlugin(Star):
                 pub = str(payload.get("public_base_url") or "").strip().rstrip("/")
                 self.public_base_url = pub
                 updates["public_base_url"] = pub
+            if "default_platform" in payload:
+                plat = normalize_platform(payload.get("default_platform"), default="")
+                if plat:
+                    updates["default_platform"] = plat
+                    if plat != self.room.platform:
+                        await self.room.switch_platform(plat, actor="控制台")
             if "default_quality" in payload:
                 q = normalize_quality_level(payload.get("default_quality"), default="")
                 if q:
@@ -883,10 +975,9 @@ class MusicTogetherPlugin(Star):
     async def _startup_refresh(self):
         await asyncio.sleep(1.0)
         try:
-            if self.room.client.has_login_cookie:
-                await self.room.refresh_account()
-                if self.room.current_track:
-                    await self.room._prepare_current_track_assets()
+            await self.room.refresh_all_accounts()
+            if self.room.current_track:
+                await self.room._prepare_current_track_assets()
         except Exception as exc:
             logger.debug(f"[MusicTogether] 启动刷新账号状态失败: {exc}")
 
@@ -945,7 +1036,7 @@ class MusicTogetherPlugin(Star):
             _ACTIVE_SERVER = None
         if _ACTIVE_SERVER_TASK is self._server_task:
             _ACTIVE_SERVER_TASK = None
-        await self.room.client.close()
+        await self.room.close_all_clients()
         logger.info("[MusicTogether] 一起听歌 Web 服务已停止")
 
     @filter.command_group("music")
@@ -958,15 +1049,16 @@ class MusicTogetherPlugin(Star):
         """查看一起听歌网页地址与实时播放状态"""
         snap = self.room.build_snapshot(include_lyrics=False)
         cur = snap.get("current_track")
+        plat_label = snap.get("platform_label") or self.room.platform_label
         track_line = (
             f"{'▶ 正在播放' if snap['is_playing'] else '⏸ 已暂停'}：《{cur['name']}》 - {cur['artist']} ({snap['position_text']}/{snap['duration_text']})"
             if cur
             else "当前暂无播放"
         )
         yield event.plain_result(
-            f"♪ 网易云一起听歌房\n"
+            f"♪ 一起听歌房（当前：{plat_label}）\n"
             f"- 网页地址：{self._get_player_url()}\n"
-            f"- 账号状态：{'已登录 (' + snap['profile']['nickname'] + ')' if snap.get('logged_in') and snap.get('profile') else '未登录（网页右上角可扫码）'}\n"
+            f"- 账号状态：{'已登录 (' + snap['profile']['nickname'] + ')' if snap.get('logged_in') and snap.get('profile') else '未登录（网页右上角可扫码或粘贴 Cookie）'}\n"
             f"- {track_line}\n"
             f"- 自动推荐续播：{'已开启' if snap.get('auto_recommend') else '已关闭'}（队列 {snap.get('queue_total', len(snap.get('queue') or []))} 首）"
         )

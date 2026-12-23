@@ -1,4 +1,4 @@
-"""一起听歌实时状态机与推荐续播服务。"""
+"""一起听歌实时状态机与多平台（网易云音乐 / QQ音乐）推荐续播服务。"""
 from __future__ import annotations
 
 import asyncio
@@ -15,6 +15,22 @@ from .netease_client import (
     NeteaseClient,
     normalize_quality_level,
 )
+from .qq_client import QQMusicClient
+
+SUPPORTED_PLATFORMS: tuple[str, ...] = ("netease", "qq")
+PLATFORM_LABELS: dict[str, str] = {
+    "netease": "网易云音乐",
+    "qq": "QQ音乐",
+}
+
+
+def normalize_platform(raw: str | None, default: str = "netease") -> str:
+    val = str(raw or "").strip().lower()
+    if val in ("qq", "qqmusic", "qq_music", "qq音乐"):
+        return "qq"
+    if val in ("netease", "163", "wyy", "cloud", "netease_music", "网易云", "网易云音乐"):
+        return "netease"
+    return default
 
 
 def format_mmss(sec: float) -> str:
@@ -24,7 +40,7 @@ def format_mmss(sec: float) -> str:
 
 
 class MusicRoomService:
-    """管理共享播放器状态、歌单队列、自动推荐续播、歌词同步与 WebSocket 广播。"""
+    """管理共享播放器状态、多平台独立队列与账号态、自动推荐续播、歌词同步与 WebSocket 广播。"""
 
     MAX_QUEUE_SIZE = 10000
     SNAPSHOT_QUEUE_WINDOW = 120
@@ -36,18 +52,45 @@ class MusicRoomService:
         default_quality: str = "lossless",
         auto_recommend_enabled: bool = True,
         import_cookie_from_link_parser: bool = True,
+        default_platform: str = "netease",
     ) -> None:
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        self.auth_file = self.data_dir / "netease_auth.json"
+        self.auth_files: dict[str, Path] = {
+            "netease": self.data_dir / "netease_auth.json",
+            "qq": self.data_dir / "qq_auth.json",
+        }
+        self.auth_file = self.auth_files["netease"]
         self.state_file = self.data_dir / "room_state.json"
 
         self.default_quality = normalize_quality_level(default_quality, default="lossless")
-        self.client = NeteaseClient()
-        self.profile: dict[str, Any] | None = None
-        self.logged_in: bool = False
+        self.clients: dict[str, Any] = {
+            "netease": NeteaseClient(),
+            "qq": QQMusicClient(),
+        }
+        self.profiles: dict[str, dict[str, Any] | None] = {
+            "netease": None,
+            "qq": None,
+        }
+        self.logged_in_map: dict[str, bool] = {
+            "netease": False,
+            "qq": False,
+        }
+        self.platform: str = normalize_platform(default_platform, default="netease")
 
-        # 播放器状态
+        # 按平台独立维护的队列与历史状态（切换平台时自动保存与恢复）
+        self._platform_states: dict[str, dict[str, Any]] = {
+            p: {
+                "queue": [],
+                "current_index": -1,
+                "position_sec": 0.0,
+                "duration_sec": 0.0,
+                "history": [],
+            }
+            for p in SUPPORTED_PLATFORMS
+        }
+
+        # 当前激活平台的播放器状态
         self.queue: list[dict[str, Any]] = []
         self.current_index: int = -1
         self.is_playing: bool = False
@@ -56,7 +99,7 @@ class MusicRoomService:
         self.position_updated_at: float = time.time()
         self.play_mode: str = "sequence"  # sequence | repeat_one | shuffle
         self.auto_recommend: bool = bool(auto_recommend_enabled)
-        self.recommend_source: str = "auto"  # auto(相似+漫游) | fm(私人漫游) | daily(每日推荐)
+        self.recommend_source: str = "auto"  # auto(相似+漫游) | fm(私人漫游/猜你喜欢) | daily(每日推荐)
         self.last_action_by: str = ""
         self.last_action_note: str = ""
         self.last_activity_at: float = 0.0
@@ -69,71 +112,172 @@ class MusicRoomService:
         self._ws_clients: set[Any] = set()
         self._state_version: int = 0
 
-        self._load_auth(import_from_link_parser=import_cookie_from_link_parser)
+        self._load_all_auth(import_from_link_parser=import_cookie_from_link_parser)
         self._load_state()
+
+    # ================= 当前平台便捷属性 =================
+
+    @property
+    def client(self) -> Any:
+        return self.clients[self.platform]
+
+    @property
+    def platform_label(self) -> str:
+        return PLATFORM_LABELS.get(self.platform, self.platform)
+
+    @property
+    def logged_in(self) -> bool:
+        return bool(self.logged_in_map.get(self.platform, False))
+
+    @logged_in.setter
+    def logged_in(self, val: bool) -> None:
+        self.logged_in_map[self.platform] = bool(val)
+
+    @property
+    def profile(self) -> dict[str, Any] | None:
+        return self.profiles.get(self.platform)
+
+    @profile.setter
+    def profile(self, val: dict[str, Any] | None) -> None:
+        self.profiles[self.platform] = val
+
+    def get_client(self, platform: str | None = None) -> Any:
+        p = normalize_platform(platform, default=self.platform) if platform else self.platform
+        return self.clients[p]
+
+    async def close_all_clients(self) -> None:
+        for cl in self.clients.values():
+            try:
+                await cl.close()
+            except Exception:
+                pass
 
     # ================= 持久化 =================
 
-    def _load_auth(self, *, import_from_link_parser: bool = True) -> None:
-        cookie = ""
-        if self.auth_file.exists():
-            try:
-                data = json.loads(self.auth_file.read_text(encoding="utf-8"))
-                cookie = str(data.get("cookie") or "").strip()
-                prof = data.get("profile")
-                if isinstance(prof, dict):
-                    self.profile = prof
-            except Exception as exc:
-                logger.warning(f"[MusicTogether] 读取登录态失败: {exc}")
-
-        if not cookie and import_from_link_parser:
+    def _load_all_auth(self, *, import_from_link_parser: bool = True) -> None:
+        link_cfg_cookies: dict[str, Any] = {}
+        if import_from_link_parser:
             candidate = self.data_dir.parent.parent / "config" / "astrbot_plugin_link_context_parser_config.json"
             if candidate.exists():
                 try:
                     cfg = json.loads(candidate.read_text(encoding="utf-8-sig"))
-                    imported = str(((cfg.get("cookies") or {}).get("netease_music_cookies")) or "").strip()
-                    if imported and "MUSIC_U=" in imported:
-                        cookie = imported
-                        logger.info("[MusicTogether] 已自动复用链接解析插件的网易云 Cookie")
+                    link_cfg_cookies = cfg.get("cookies") or {}
                 except Exception as exc:
-                    logger.debug(f"[MusicTogether] 尝试复用网易云 Cookie 失败: {exc}")
+                    logger.debug(f"[MusicTogether] 读取链接解析插件配置失败: {exc}")
 
-        if cookie:
-            self.client.set_cookie(cookie)
-            self.logged_in = self.client.has_login_cookie
+        for plat, cfg_key, hint_token in (
+            ("netease", "netease_music_cookies", "MUSIC_U="),
+            ("qq", "qq_music_cookies", "qm_keyst="),
+        ):
+            cookie = ""
+            af = self.auth_files[plat]
+            if af.exists():
+                try:
+                    data = json.loads(af.read_text(encoding="utf-8"))
+                    cookie = str(data.get("cookie") or "").strip()
+                    prof = data.get("profile")
+                    if isinstance(prof, dict):
+                        self.profiles[plat] = prof
+                except Exception as exc:
+                    logger.warning(f"[MusicTogether] 读取 {plat} 登录态失败: {exc}")
 
-    def save_auth(self) -> None:
+            if not cookie and import_from_link_parser:
+                imported = str(link_cfg_cookies.get(cfg_key) or "").strip()
+                if imported and (hint_token in imported or (plat == "qq" and "qqmusic_key=" in imported)):
+                    cookie = imported
+                    logger.info(f"[MusicTogether] 已自动复用链接解析插件的 {PLATFORM_LABELS[plat]} Cookie")
+
+            if cookie:
+                self.clients[plat].set_cookie(cookie)
+                self.logged_in_map[plat] = bool(self.clients[plat].has_login_cookie)
+
+    def save_auth(self, platform: str | None = None) -> None:
+        plat = normalize_platform(platform, default=self.platform) if platform else self.platform
         payload = {
-            "cookie": self.client.cookie_string,
-            "profile": self.profile,
+            "platform": plat,
+            "cookie": self.clients[plat].cookie_string,
+            "profile": self.profiles.get(plat),
             "updated_at": time.time(),
         }
-        self.auth_file.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        self.auth_files[plat].write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def _sync_active_to_platform_bucket(self) -> None:
+        self._platform_states[self.platform] = {
+            "queue": self.queue[: self.MAX_QUEUE_SIZE],
+            "current_index": self.current_index,
+            "position_sec": self.estimated_position_sec(),
+            "duration_sec": self.effective_duration_sec(),
+            "history": self.history[:60],
+        }
+
+    def _restore_platform_bucket(self, plat: str) -> None:
+        bucket = self._platform_states.get(plat) or {}
+        self.queue = list(bucket.get("queue") or [])[: self.MAX_QUEUE_SIZE]
+        self.current_index = int(bucket.get("current_index", -1))
+        if self.current_index >= len(self.queue):
+            self.current_index = len(self.queue) - 1
+        self.position_sec = max(0.0, float(bucket.get("position_sec") or 0.0))
+        self.duration_sec = max(0.0, float(bucket.get("duration_sec") or 0.0))
+        self.history = list(bucket.get("history") or [])[:60]
+        self.position_updated_at = time.time()
+        self._queue_version += 1
 
     def _load_state(self) -> None:
         if not self.state_file.exists():
             return
         try:
             data = json.loads(self.state_file.read_text(encoding="utf-8"))
-            if isinstance(data.get("queue"), list):
-                self.queue = data["queue"][: self.MAX_QUEUE_SIZE]
-            self.current_index = int(data.get("current_index", -1))
-            if self.current_index >= len(self.queue):
-                self.current_index = len(self.queue) - 1
+            saved_plat = normalize_platform(data.get("active_platform"), default=self.platform)
+            self.platform = saved_plat
+
+            raw_buckets = data.get("platform_states")
+            if isinstance(raw_buckets, dict):
+                for p in SUPPORTED_PLATFORMS:
+                    b = raw_buckets.get(p)
+                    if isinstance(b, dict):
+                        q = list(b.get("queue") or [])[: self.MAX_QUEUE_SIZE]
+                        idx = int(b.get("current_index", -1))
+                        if idx >= len(q):
+                            idx = len(q) - 1
+                        self._platform_states[p] = {
+                            "queue": q,
+                            "current_index": idx,
+                            "position_sec": max(0.0, float(b.get("position_sec") or 0.0)),
+                            "duration_sec": max(0.0, float(b.get("duration_sec") or 0.0)),
+                            "history": list(b.get("history") or [])[:60],
+                        }
+            else:
+                # 兼容旧版单平台（网易云）room_state.json
+                q = list(data.get("queue") or [])[: self.MAX_QUEUE_SIZE]
+                idx = int(data.get("current_index", -1))
+                if idx >= len(q):
+                    idx = len(q) - 1
+                self._platform_states["netease"] = {
+                    "queue": q,
+                    "current_index": idx,
+                    "position_sec": 0.0,
+                    "duration_sec": 0.0,
+                    "history": list(data.get("history") or [])[:60],
+                }
+
+            self._restore_platform_bucket(self.platform)
+
             self.play_mode = str(data.get("play_mode") or "sequence")
             if "auto_recommend" in data:
                 self.auto_recommend = bool(data["auto_recommend"])
             self.recommend_source = str(data.get("recommend_source") or "auto")
             if data.get("quality"):
                 self.default_quality = normalize_quality_level(data.get("quality"), default=self.default_quality)
-            if isinstance(data.get("history"), list):
-                self.history = data["history"][:60]
         except Exception as exc:
             logger.warning(f"[MusicTogether] 读取播放状态失败: {exc}")
 
     def _save_state(self) -> None:
         try:
+            self._sync_active_to_platform_bucket()
             payload = {
+                "active_platform": self.platform,
+                "platform_states": self._platform_states,
+                # 保留顶层兼容字段，方便旧工具或调试查看
                 "queue": self.queue[: self.MAX_QUEUE_SIZE],
                 "current_index": self.current_index,
                 "play_mode": self.play_mode,
@@ -146,6 +290,59 @@ class MusicRoomService:
             self.state_file.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         except Exception as exc:
             logger.debug(f"[MusicTogether] 保存播放状态失败: {exc}")
+
+    # ================= 平台切换 =================
+
+    async def switch_platform(self, platform: str, *, actor: str = "用户") -> dict[str, Any]:
+        """在网易云音乐 / QQ音乐之间自由切换，并持久化为下次进入的默认平台。"""
+        target = normalize_platform(platform, default="")
+        if target not in SUPPORTED_PLATFORMS:
+            return {"ok": False, "error": f"不支持的音乐平台: {platform}（支持 netease / qq）"}
+
+        async with self._lock:
+            if target == self.platform:
+                return {
+                    "ok": True,
+                    "changed": False,
+                    "platform": self.platform,
+                    "platform_label": self.platform_label,
+                    "state": self.build_snapshot(include_lyrics=False),
+                }
+            # 保存旧平台进度与队列，并暂停当前播放避免切平台后突然出声或冲突
+            self._sync_active_to_platform_bucket()
+            self.is_playing = False
+            self.platform = target
+            self._restore_platform_bucket(target)
+            self.current_lyrics = {"song_id": "", "lines": [], "instrumental": False}
+            self.current_stream_meta = {}
+            self.last_activity_at = time.time()
+            self.last_action_by = actor
+            self.last_action_note = f"{actor}切换到了 {self.platform_label}"
+
+            if self.current_track:
+                await self._prepare_current_track_assets()
+            self._save_state()
+
+        # 如果该平台有登录态但还没拉过昵称，顺手刷新一次
+        if self.clients[target].has_login_cookie and not self.profiles.get(target):
+            try:
+                await self.refresh_account(platform=target)
+            except Exception:
+                pass
+
+        await self.broadcast_state(
+            event_type="platform_change",
+            extra={"platform": self.platform, "platform_label": self.platform_label, "actor": actor},
+        )
+        return {
+            "ok": True,
+            "changed": True,
+            "platform": self.platform,
+            "platform_label": self.platform_label,
+            "state": self.build_snapshot(include_lyrics=False),
+        }
+
+    # ================= 占位曲目按需补全 =================
 
     @staticmethod
     def _is_stub_track(track: dict[str, Any] | None) -> bool:
@@ -178,6 +375,7 @@ class MusicRoomService:
                     src = self.queue[idx].get("source") or "playlist"
                     hydrated = dict(detail)
                     hydrated["source"] = src
+                    hydrated["platform"] = self.platform
                     self.queue[idx] = hydrated
 
     async def get_queue_slice(self, offset: int = 0, limit: int = 80) -> dict[str, Any]:
@@ -192,6 +390,7 @@ class MusicRoomService:
             items = [dict(self.queue[i], _queue_index=i) for i in range(off, end)]
             return {
                 "ok": True,
+                "platform": self.platform,
                 "total": total,
                 "offset": off,
                 "limit": lim,
@@ -203,26 +402,39 @@ class MusicRoomService:
 
     # ================= 登录状态刷新 =================
 
-    async def refresh_account(self) -> dict[str, Any]:
-        status = await self.client.get_account_status()
-        self.logged_in = bool(status.get("logged_in"))
-        self.profile = status.get("profile") if self.logged_in else None
-        self.save_auth()
-        await self.broadcast_state()
-        return {"logged_in": self.logged_in, "profile": self.profile}
+    async def refresh_account(self, *, platform: str | None = None) -> dict[str, Any]:
+        plat = normalize_platform(platform, default=self.platform) if platform else self.platform
+        status = await self.clients[plat].get_account_status()
+        self.logged_in_map[plat] = bool(status.get("logged_in"))
+        self.profiles[plat] = status.get("profile") if self.logged_in_map[plat] else None
+        self.save_auth(plat)
+        if plat == self.platform:
+            await self.broadcast_state()
+        return {"platform": plat, "logged_in": self.logged_in_map[plat], "profile": self.profiles[plat]}
 
-    async def set_cookie_and_verify(self, raw_cookie: str) -> dict[str, Any]:
-        self.client.set_cookie(raw_cookie)
-        res = await self.refresh_account()
+    async def refresh_all_accounts(self) -> None:
+        for plat in SUPPORTED_PLATFORMS:
+            if self.clients[plat].has_login_cookie:
+                try:
+                    await self.refresh_account(platform=plat)
+                except Exception as exc:
+                    logger.debug(f"[MusicTogether] 刷新 {plat} 登录态失败: {exc}")
+
+    async def set_cookie_and_verify(self, raw_cookie: str, *, platform: str | None = None) -> dict[str, Any]:
+        plat = normalize_platform(platform, default=self.platform) if platform else self.platform
+        self.clients[plat].set_cookie(raw_cookie)
+        res = await self.refresh_account(platform=plat)
         return res
 
-    async def logout(self) -> dict[str, Any]:
-        self.client.set_cookie("")
-        self.logged_in = False
-        self.profile = None
-        self.save_auth()
-        await self.broadcast_state()
-        return {"logged_in": False, "profile": None}
+    async def logout(self, *, platform: str | None = None) -> dict[str, Any]:
+        plat = normalize_platform(platform, default=self.platform) if platform else self.platform
+        self.clients[plat].set_cookie("")
+        self.logged_in_map[plat] = False
+        self.profiles[plat] = None
+        self.save_auth(plat)
+        if plat == self.platform:
+            await self.broadcast_state()
+        return {"platform": plat, "logged_in": False, "profile": None}
 
     # ================= 当前进度与歌词计算 =================
 
@@ -310,11 +522,28 @@ class MusicRoomService:
             end = min(total_q, start + self.SNAPSHOT_QUEUE_WINDOW)
             queue_payload = [dict(self.queue[i], _queue_index=i) for i in range(start, end)]
             queue_window_offset = start
+
+        accounts_summary = {
+            p: {
+                "platform": p,
+                "label": PLATFORM_LABELS[p],
+                "logged_in": bool(self.logged_in_map.get(p, False)),
+                "profile": self.profiles.get(p),
+            }
+            for p in SUPPORTED_PLATFORMS
+        }
+
         snap: dict[str, Any] = {
             "version": self._state_version,
             "queue_version": self._queue_version,
             "server_time": time.time(),
             "online_clients": len(self._ws_clients),
+            "platform": self.platform,
+            "platform_label": self.platform_label,
+            "supported_platforms": [
+                {"id": p, "label": PLATFORM_LABELS[p]} for p in SUPPORTED_PLATFORMS
+            ],
+            "accounts": accounts_summary,
             "logged_in": self.logged_in,
             "profile": self.profile,
             "current_index": self.current_index,
@@ -372,7 +601,6 @@ class MusicRoomService:
 
     async def _prepare_current_track_assets(self) -> None:
         if 0 <= self.current_index < len(self.queue):
-            # 确保当前歌曲和前后几首待播都具备完整歌名/歌手/封面，同时仅当前这首拉音频与歌词
             prefetch = [
                 i
                 for i in range(max(0, self.current_index - 1), min(len(self.queue), self.current_index + 6))
@@ -388,6 +616,10 @@ class MusicRoomService:
         sid = str(track.get("id") or "")
         if not sid:
             return
+        # 若曲目携带 media_mid，同步预热到 QQ 客户端缓存，避免二次查详情
+        if self.platform == "qq" and isinstance(self.client, QQMusicClient) and sid not in self.client._track_detail_cache:
+            self.client._track_detail_cache[sid] = dict(track)
+
         if not self.duration_sec and track.get("duration_sec"):
             self.duration_sec = float(track.get("duration_sec") or 0.0)
         lyrics_task = self.client.get_lyrics(sid)
@@ -396,6 +628,9 @@ class MusicRoomService:
         self.current_lyrics = lyrics
         self.current_stream_meta = {
             "song_id": sid,
+            "platform": self.platform,
+            "ok": bool(stream_info.get("ok", True)),
+            "error": str(stream_info.get("error") or ""),
             "requested_level": stream_info.get("requested_level", self.default_quality),
             "level": stream_info.get("level", ""),
             "level_label": stream_info.get("level_label", ""),
@@ -412,6 +647,7 @@ class MusicRoomService:
         sid = str(track["id"])
         self.history = [h for h in self.history if str(h.get("id")) != sid]
         entry = dict(track)
+        entry["platform"] = self.platform
         entry["played_at"] = time.time()
         self.history.insert(0, entry)
         self.history = self.history[:60]
@@ -423,7 +659,7 @@ class MusicRoomService:
         start_song_id: str = "",
         actor: str = "用户",
     ) -> dict[str, Any]:
-        """一键载入整张歌单的全部歌曲（支持上千首不截断）：立即加载前 100 首与起播曲目附近，其余以轻量 ID 挂入队列按需补全。"""
+        """一键载入整张歌单的全部歌曲（支持上千首不截断）。"""
         overview = await self.client.get_playlist_overview(playlist_id)
         pl_meta = overview.get("playlist")
         track_ids: list[str] = list(overview.get("track_ids") or [])
@@ -431,14 +667,12 @@ class MusicRoomService:
         if not pl_meta or not track_ids:
             return {"ok": False, "error": "歌单为空或无法读取"}
 
-        # 去重保持原序，最多 MAX_QUEUE_SIZE 首
         dedup_ids = list(dict.fromkeys(track_ids))[: self.MAX_QUEUE_SIZE]
         start_idx = 0
         start_sid = str(start_song_id or "").strip()
         if start_sid and start_sid in dedup_ids:
             start_idx = dedup_ids.index(start_sid)
 
-        # 首屏立即补齐：从 start_idx 附近 + 前 80 首，其余保持轻量占位按需补全
         eager_set: list[str] = []
         for idx in list(range(0, min(len(dedup_ids), 80))) + list(
             range(max(0, start_idx - 10), min(len(dedup_ids), start_idx + 40))
@@ -455,11 +689,13 @@ class MusicRoomService:
             if item:
                 t = dict(item)
                 t["source"] = "playlist"
+                t["platform"] = self.platform
                 new_q.append(t)
             else:
                 new_q.append(
                     {
                         "id": sid,
+                        "platform": self.platform,
                         "name": "",
                         "artist": "",
                         "album": "",
@@ -514,6 +750,9 @@ class MusicRoomService:
             if not sid:
                 return {"ok": False, "error": "曲目缺少有效 ID"}
 
+            track = dict(track)
+            track["platform"] = self.platform
+
             if replace_queue:
                 new_q = [track]
                 if extra_tracks:
@@ -522,7 +761,9 @@ class MusicRoomService:
                         tid = str(item.get("id") or "")
                         if tid and tid not in seen:
                             seen.add(tid)
-                            new_q.append(item)
+                            copy_item = dict(item)
+                            copy_item["platform"] = self.platform
+                            new_q.append(copy_item)
                 self.queue = new_q[: self.MAX_QUEUE_SIZE]
                 self.current_index = 0
                 self._queue_version += 1
@@ -530,6 +771,7 @@ class MusicRoomService:
                 existing_idx = next((i for i, t in enumerate(self.queue) if str(t.get("id")) == sid), -1)
                 if existing_idx >= 0:
                     self.current_index = existing_idx
+                    self.queue[existing_idx] = track
                 else:
                     insert_pos = self.current_index + 1 if 0 <= self.current_index < len(self.queue) else len(self.queue)
                     self.queue.insert(insert_pos, track)
@@ -542,7 +784,9 @@ class MusicRoomService:
                         tid = str(item.get("id") or "")
                         if tid and tid not in seen:
                             seen.add(tid)
-                            self.queue.append(item)
+                            copy_item = dict(item)
+                            copy_item["platform"] = self.platform
+                            self.queue.append(copy_item)
                             added_extra = True
                     if added_extra:
                         self._queue_version += 1
@@ -603,7 +847,9 @@ class MusicRoomService:
                 if not tid or tid in seen:
                     continue
                 seen.add(tid)
-                self.queue.insert(insert_at, item)
+                copy_item = dict(item)
+                copy_item["platform"] = self.platform
+                self.queue.insert(insert_at, copy_item)
                 insert_at += 1
                 added += 1
             self.queue = self.queue[: self.MAX_QUEUE_SIZE]
@@ -683,15 +929,14 @@ class MusicRoomService:
     async def set_playing(self, playing: bool, *, actor: str = "用户") -> dict[str, Any]:
         async with self._lock:
             if playing and not self.current_track:
-                # 队列为空时，自动拉取推荐歌开播
                 rec = await self._fetch_auto_recommend_batch(limit=8)
                 if not rec:
                     return {"ok": False, "error": "播放列表为空，且暂时拉取不到推荐歌曲"}
-                self.queue = rec
+                self.queue = [dict(x, platform=self.platform) for x in rec]
                 self.current_index = 0
                 self.position_sec = 0.0
                 self.duration_sec = float(rec[0].get("duration_sec") or 0.0)
-                self._record_history(rec[0])
+                self._record_history(self.queue[0])
                 await self._prepare_current_track_assets()
             else:
                 self.position_sec = self.estimated_position_sec()
@@ -740,7 +985,6 @@ class MusicRoomService:
                 if norm_q and norm_q != self.default_quality:
                     self.default_quality = norm_q
                     quality_changed = True
-                    # 保留当前播放位置，重新获取新音质流信息
                     self.position_sec = self.estimated_position_sec()
                     self.position_updated_at = time.time()
                     if self.current_track:
@@ -770,9 +1014,12 @@ class MusicRoomService:
         duration_sec: float | None = None,
         is_playing: bool | None = None,
         song_id: str | None = None,
+        platform: str | None = None,
     ) -> None:
         """接收前端网页定时上报的真实播放进度。"""
         async with self._lock:
+            if platform and normalize_platform(platform, default=self.platform) != self.platform:
+                return
             cur = self.current_track
             if song_id and cur and str(cur.get("id")) != str(song_id):
                 return
@@ -790,7 +1037,7 @@ class MusicRoomService:
     # ================= 自动推荐续播 =================
 
     async def _fetch_auto_recommend_batch(self, *, seed_song_id: str = "", limit: int = 8) -> list[dict[str, Any]]:
-        """像网易云客户端一样，根据当前歌曲相似推荐 + 私人漫游 + 每日推荐混合补入新歌。"""
+        """按当前平台拉取相似推荐 + 私人漫游/猜你喜欢 + 每日推荐混合补入新歌。"""
         existing_ids = {str(t.get("id")) for t in self.queue}
         recent_ids = {str(h.get("id")) for h in self.history[:15]}
         candidates: list[dict[str, Any]] = []
@@ -802,7 +1049,6 @@ class MusicRoomService:
             if len(candidates) < 4:
                 candidates.extend(await self.client.get_personal_fm())
         else:
-            # auto：优先当前歌曲相似推荐 + 私人漫游 + 日推兜底
             if seed_song_id:
                 try:
                     candidates.extend(await self.client.get_similar_songs(seed_song_id))
@@ -824,7 +1070,6 @@ class MusicRoomService:
             except Exception:
                 pass
 
-        # 优先过滤掉队列里已有且最近播过的歌
         fresh: list[dict[str, Any]] = []
         fallback: list[dict[str, Any]] = []
         seen_local: set[str] = set()
@@ -833,10 +1078,12 @@ class MusicRoomService:
             if not tid or tid in seen_local:
                 continue
             seen_local.add(tid)
+            copy_item = dict(item)
+            copy_item["platform"] = self.platform
             if tid not in existing_ids and tid not in recent_ids:
-                fresh.append(item)
+                fresh.append(copy_item)
             elif tid not in existing_ids:
-                fallback.append(item)
+                fallback.append(copy_item)
 
         picked = fresh[:limit]
         if len(picked) < limit:
@@ -850,11 +1097,13 @@ class MusicRoomService:
         actor: str = "用户",
         replace_queue: bool = True,
     ) -> dict[str, Any]:
-        """一键开启每日推荐 / 私人漫游 / 相似电台播放。"""
+        """一键开启每日推荐 / 私人漫游(猜你喜欢) / 相似电台播放。"""
         tracks: list[dict[str, Any]] = []
-        label = "私人漫游"
+        fm_label = "猜你喜欢电台" if self.platform == "qq" else "私人漫游"
+        daily_label = "每日30首" if self.platform == "qq" else "每日推荐"
+        label = fm_label
         if mode == "daily":
-            label = "每日推荐"
+            label = daily_label
             tracks = await self.client.get_daily_recommend()
         elif mode == "simi" and self.current_track:
             label = f"《{self.current_track.get('name')}》相似漫游"
@@ -862,9 +1111,9 @@ class MusicRoomService:
             if not tracks:
                 tracks = await self.client.get_personal_fm()
         else:
-            label = "私人漫游"
+            label = fm_label
             batch1 = await self.client.get_personal_fm()
-            batch2 = await self.client.get_personal_fm()
+            batch2 = await self.client.get_personal_fm() if len(batch1) < 10 else []
             seen = set()
             for t in batch1 + batch2:
                 tid = str(t.get("id") or "")
@@ -887,7 +1136,7 @@ class MusicRoomService:
         return await self.play_track(
             tracks[0],
             actor=actor,
-            note=f"{actor}开启了{label}",
+            note=f"{actor}开启了{self.platform_label}{label}",
             replace_queue=replace_queue,
             extra_tracks=tracks[1:],
         )
@@ -906,7 +1155,6 @@ class MusicRoomService:
                 if not self.queue:
                     return {"ok": False, "error": "播放列表为空"}
             elif ended_naturally and self.play_mode == "repeat_one":
-                # 单曲循环自然播完
                 pass
             elif self.play_mode == "shuffle" and len(self.queue) > 1:
                 choices = [i for i in range(len(self.queue)) if i != self.current_index]
@@ -985,7 +1233,6 @@ class MusicRoomService:
         if not track:
             return ""
         now = time.time()
-        # 超过 45 分钟无任何活动且未在播放时不打扰上下文
         if not self.is_playing:
             if not inject_when_paused:
                 return ""
@@ -999,7 +1246,7 @@ class MusicRoomService:
 
         lines: list[str] = [
             "<music_together_live_status>",
-            f"当前一起听歌状态：{status_label}（网页在线端：{len(self._ws_clients)}）",
+            f"当前一起听歌状态：{status_label}（平台：{self.platform_label} ｜ 网页在线端：{len(self._ws_clients)}）",
             f"当前曲目：《{track.get('name')}》 - {track.get('artist')}"
             + (f"（专辑：{track.get('album')}）" if track.get("album") else ""),
             f"当前播放进度：{format_mmss(pos)} / {format_mmss(dur)}（曲目ID：{track.get('id')}）",
@@ -1029,7 +1276,7 @@ class MusicRoomService:
                 lines.append(f"{marker}[{row['time']}] {text}")
 
         lines.append(
-            "提示：你可以自然聊聊正在听的歌与当前唱到的歌词；如需查完整歌词/歌单/搜歌/点歌/切歌/暂停或开启推荐漫游，请直接调用 music_together_* 工具。"
+            "提示：你可以自然聊聊正在听的歌与当前唱到的歌词；如需切换平台(网易云/QQ音乐)、查完整歌词/歌单/搜歌/点歌/切歌/暂停或开启推荐漫游，请直接调用 music_together_* 工具。"
         )
         lines.append("</music_together_live_status>")
         return "\n".join(lines)

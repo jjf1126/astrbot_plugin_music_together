@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <meta name="theme-color" content="#0d111a" />
-  <title>一起听歌 · 网易云同步播放器</title>
+  <title>一起听歌 · 双平台同步播放器</title>
   <style>
     :root {
       --bg: #0c1018;
@@ -198,6 +198,63 @@
       background-repeat: no-repeat;
     }
     .quality-select:hover { background-color: rgba(255, 255, 255, 0.15); }
+    .platform-switch {
+      display: inline-flex;
+      align-items: center;
+      padding: 3px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid var(--panel-border);
+      gap: 2px;
+      flex-shrink: 0;
+    }
+    .plat-btn {
+      appearance: none;
+      border: none;
+      background: transparent;
+      color: var(--text-dim);
+      padding: 5px 11px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.2s ease;
+      white-space: nowrap;
+    }
+    .plat-btn:hover { color: var(--text); }
+    .plat-btn.active[data-platform="netease"] {
+      background: linear-gradient(135deg, rgba(255, 93, 115, 0.92), rgba(235, 72, 108, 0.85));
+      color: #fff;
+      box-shadow: 0 4px 12px rgba(255, 93, 115, 0.32);
+    }
+    .plat-btn.active[data-platform="qq"] {
+      background: linear-gradient(135deg, rgba(49, 194, 124, 0.92), rgba(32, 178, 132, 0.85));
+      color: #fff;
+      box-shadow: 0 4px 12px rgba(49, 194, 124, 0.32);
+    }
+    body.platform-qq .brand-dot {
+      background: linear-gradient(135deg, #31c27c, #27b1d8);
+      box-shadow: 0 6px 18px rgba(49, 194, 124, 0.35);
+    }
+    body.platform-qq .chip-btn.primary {
+      background: linear-gradient(135deg, rgba(49, 194, 124, 0.92), rgba(34, 184, 146, 0.86));
+      border-color: rgba(74, 224, 155, 0.5);
+      box-shadow: 0 6px 18px rgba(49, 194, 124, 0.28);
+    }
+    body.platform-qq .song-row.playing {
+      background: linear-gradient(90deg, rgba(49, 194, 124, 0.22), rgba(39, 177, 216, 0.12));
+      border-color: rgba(49, 194, 124, 0.42);
+    }
+    body.platform-qq .lyric-line.active {
+      text-shadow: 0 4px 24px rgba(49, 194, 124, 0.35);
+    }
+    body.platform-qq .ambient-mesh {
+      background:
+        radial-gradient(60% 55% at 18% 12%, rgba(49, 194, 124, 0.24), transparent 68%),
+        radial-gradient(55% 60% at 86% 24%, rgba(39, 177, 216, 0.22), transparent 70%),
+        radial-gradient(60% 50% at 50% 95%, rgba(82, 224, 196, 0.16), transparent 70%),
+        linear-gradient(180deg, rgba(10, 14, 22, 0.35), rgba(10, 14, 22, 0.82) 70%, rgba(9, 12, 19, 0.96));
+    }
     .quality-select option {
       background: #171e2f;
       color: #eef2ff;
@@ -937,6 +994,17 @@
         gap: 8px;
         flex-shrink: 1;
       }
+      .top-actions .platform-switch {
+        grid-column: 1 / -1;
+        width: 100%;
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+      }
+      .top-actions .plat-btn {
+        width: 100%;
+        text-align: center;
+        padding: 6px 8px;
+      }
       .top-actions .quality-select,
       .top-actions .chip-btn {
         width: 100%;
@@ -992,7 +1060,7 @@
       <div class="brand">
         <div class="brand-dot">♪</div>
         <div>
-          <div class="brand-title">一起听歌 · 网易云同步房</div>
+          <div id="brandTitle" class="brand-title">一起听歌 · 网易云音乐</div>
           <div class="brand-sub">
             <span id="livePill" class="live-pill offline"><span class="live-dot"></span><span id="liveText">连接中</span></span>
             <span id="lastActionText">打开任意一首歌，两边实时同步进度与歌词</span>
@@ -1000,6 +1068,10 @@
         </div>
       </div>
       <div class="top-actions">
+        <div id="platformSwitch" class="platform-switch" role="tablist" aria-label="音乐平台切换">
+          <button class="plat-btn active" data-platform="netease" type="button">网易云</button>
+          <button class="plat-btn" data-platform="qq" type="button">QQ音乐</button>
+        </div>
         <select id="qualitySelect" class="quality-select" title="首选音质（无权限或无音源时自动取当前最高可用音质）">
           <option value="jymaster">超清母带</option>
           <option value="hires">Hi-Res</option>
@@ -1086,12 +1158,12 @@
         <div id="tab-discover" class="tab-panel active">
           <div class="quick-radio-grid">
             <button id="tileFM" class="radio-tile" type="button">
-              <div class="radio-tile-title">✦ 私人漫游</div>
-              <div class="radio-tile-sub">像客户端一样一直续播</div>
+              <div id="tileFMTitle" class="radio-tile-title">✦ 私人漫游</div>
+              <div id="tileFMSub" class="radio-tile-sub">像客户端一样一直续播</div>
             </button>
             <button id="tileDaily" class="radio-tile" type="button">
-              <div class="radio-tile-title">☀ 每日推荐</div>
-              <div class="radio-tile-sub">今日专属推荐歌单</div>
+              <div id="tileDailyTitle" class="radio-tile-title">☀ 每日推荐</div>
+              <div id="tileDailySub" class="radio-tile-sub">今日专属推荐歌单</div>
             </button>
             <button id="tileSimi" class="radio-tile" type="button">
               <div class="radio-tile-title">∞ 顺着这首听</div>
@@ -1142,19 +1214,19 @@
   <div id="loginModal" class="modal-mask">
     <div class="modal-card">
       <div class="modal-head">
-        <div class="modal-title">连接网易云账号</div>
+        <div id="loginModalTitle" class="modal-title">连接网易云账号</div>
         <button id="btnCloseLogin" class="mini-btn" type="button">关闭</button>
       </div>
       <div id="accountSummary" style="font-size:13px;color:var(--text-dim);">登录后可听 VIP 完整曲库、拉取每日推荐、私人漫游与个人歌单。</div>
       <div class="qr-stage">
-        <img id="qrImg" class="qr-img" alt="网易云登录二维码" />
+        <img id="qrImg" class="qr-img" alt="登录二维码" />
         <div id="qrStatus" style="font-size:13px;color:var(--text-dim);">正在生成二维码…</div>
         <button id="btnRefreshQr" class="chip-btn" type="button">刷新二维码</button>
       </div>
       <details style="font-size:12.5px;color:var(--text-dim);">
-        <summary style="cursor:pointer;">或者直接粘贴网易云 Cookie（含 MUSIC_U）</summary>
+        <summary id="cookieSummaryText" style="cursor:pointer;">或者直接粘贴网易云 Cookie（含 MUSIC_U）</summary>
         <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
-          <textarea id="cookieInput" class="cookie-area" placeholder="粘贴 MUSIC_U=... 完整 Cookie 字符串"></textarea>
+          <textarea id="cookieInput" class="cookie-area" placeholder="粘贴完整 Cookie 字符串"></textarea>
           <div style="display:flex;gap:8px;justify-content:flex-end;">
             <button id="btnLogout" class="mini-btn" type="button">退出当前账号</button>
             <button id="btnSaveCookie" class="chip-btn primary" type="button">保存 Cookie</button>
@@ -1204,6 +1276,13 @@
     const qualitySelect = document.getElementById('qualitySelect');
     const btnAutoRec = document.getElementById('btnAutoRec');
     const btnLogin = document.getElementById('btnLogin');
+    const brandTitle = document.getElementById('brandTitle');
+    const platformSwitch = document.getElementById('platformSwitch');
+    const searchInput = document.getElementById('searchInput');
+    const tileFMTitle = document.getElementById('tileFMTitle');
+    const tileFMSub = document.getElementById('tileFMSub');
+    const tileDailyTitle = document.getElementById('tileDailyTitle');
+    const tileDailySub = document.getElementById('tileDailySub');
     const livePill = document.getElementById('livePill');
     const liveText = document.getElementById('liveText');
     const lastActionText = document.getElementById('lastActionText');
@@ -1212,7 +1291,9 @@
 
     let state = null;
     let ws = null;
+    let activePlatform = 'netease';
     let currentLoadedSongId = '';
+    let currentLoadedPlatform = '';
     let currentLoadedQuality = '';
     let lyricLines = [];
     let activeLyricIdx = -1;
@@ -1223,6 +1304,66 @@
     let toastTimer = null;
     let lastReportAt = 0;
     let endedGuardId = '';
+
+    const PLATFORM_META = {
+      netease: {
+        label: '网易云音乐',
+        short: '网易云',
+        loginBtn: '网易云登录',
+        fmTitle: '✦ 私人漫游',
+        fmSub: '像客户端一样一直续播',
+        dailyTitle: '☀ 每日推荐',
+        dailySub: '今日专属推荐歌单',
+        searchPlaceholder: '搜索网易云歌名、歌手或专辑…',
+        playlistHeader: '我的网易云歌单 & 推荐歌单',
+        cookieSummary: '或者直接粘贴网易云 Cookie（含 MUSIC_U）',
+        cookiePlaceholder: '粘贴含 MUSIC_U=... 的完整网易云 Cookie 字符串',
+      },
+      qq: {
+        label: 'QQ音乐',
+        short: 'QQ音乐',
+        loginBtn: 'QQ音乐登录',
+        fmTitle: '✦ 猜你喜欢',
+        fmSub: 'QQ音乐个性化电台续播',
+        dailyTitle: '☀ 每日30首',
+        dailySub: '今日专属推荐歌曲',
+        searchPlaceholder: '搜索 QQ 音乐歌名、歌手或专辑…',
+        playlistHeader: '我的 QQ 音乐歌单 & 推荐歌单',
+        cookieSummary: '或者直接粘贴 QQ 音乐网页 Cookie（含 qm_keyst / uin）',
+        cookiePlaceholder: '粘贴从 y.qq.com 复制的完整 Cookie（需含 uin 和 qm_keyst）',
+      },
+    };
+
+    function getPlatMeta(p) {
+      return PLATFORM_META[p === 'qq' ? 'qq' : 'netease'];
+    }
+
+    function formatCoverUrl(url, size = 500) {
+      if (!url) return '';
+      if (url.includes('music.126.net') && !url.includes('?')) {
+        return `${url}?param=${size}y${size}`;
+      }
+      return url;
+    }
+
+    function syncPlatformUI(plat) {
+      const p = plat === 'qq' ? 'qq' : 'netease';
+      const meta = getPlatMeta(p);
+      document.body.classList.toggle('platform-qq', p === 'qq');
+      document.title = `一起听歌 · ${meta.label}`;
+      brandTitle.textContent = `一起听歌 · ${meta.label}`;
+      searchInput.placeholder = meta.searchPlaceholder;
+      tileFMTitle.textContent = meta.fmTitle;
+      tileFMSub.textContent = meta.fmSub;
+      tileDailyTitle.textContent = meta.dailyTitle;
+      tileDailySub.textContent = meta.dailySub;
+      if (document.getElementById('playlistTracks').style.display === 'none') {
+        document.getElementById('playlistHeader').textContent = meta.playlistHeader;
+      }
+      platformSwitch.querySelectorAll('.plat-btn').forEach((b) => {
+        b.classList.toggle('active', b.dataset.platform === p);
+      });
+    }
 
     const MODE_ICON = { sequence: '⇄', repeat_one: '🔂', shuffle: '🔀' };
     const MODE_LABEL = { sequence: '列表顺序', repeat_one: '单曲循环', shuffle: '随机播放' };
@@ -1275,6 +1416,30 @@
       state = nextState;
       if (!state) return;
 
+      const nextPlatform = state.platform === 'qq' ? 'qq' : 'netease';
+      const platformChanged = nextPlatform !== activePlatform || eventType === 'platform_change';
+      activePlatform = nextPlatform;
+      const pMeta = getPlatMeta(activePlatform);
+      syncPlatformUI(activePlatform);
+
+      if (platformChanged && eventType !== 'init') {
+        // 平台切换时重置歌单与搜索视图，并重新拉取新平台推荐列表
+        discoverSongs = [];
+        searchSongs = [];
+        playlistTracksData = [];
+        activePlaylist = { id: '', name: '', total: 0, offset: 0, hasMore: false, loading: false };
+        document.getElementById('playlistTracks').style.display = 'none';
+        document.getElementById('playlistGrid').style.display = 'flex';
+        document.getElementById('btnBackPlaylists').style.display = 'none';
+        document.getElementById('playlistGrid').dataset.loaded = '';
+        document.getElementById('searchList').innerHTML = '';
+        document.getElementById('searchMeta').textContent = `在上方输入${pMeta.short}歌名或歌手开始搜索`;
+        loadDiscover();
+        if (document.getElementById('tab-playlists').classList.contains('active')) {
+          loadPlaylists();
+        }
+      }
+
       // 顶栏信息
       lastActionText.textContent = state.last_action_note || '已同步，随时点歌切歌';
       btnAutoRec.classList.toggle('active', !!state.auto_recommend);
@@ -1289,7 +1454,7 @@
         const av = state.profile.avatar ? `<img class="user-avatar" src="${esc(state.profile.avatar)}" alt="" />` : '';
         btnLogin.innerHTML = `${av}<span>${esc(state.profile.nickname || '已登录')}</span>`;
       } else {
-        btnLogin.textContent = '网易云登录';
+        btnLogin.textContent = pMeta.loginBtn;
       }
 
       const track = state.current_track;
@@ -1300,12 +1465,13 @@
 
       if (!track) {
         currentLoadedSongId = '';
+        currentLoadedPlatform = activePlatform;
         audio.pause();
         audio.removeAttribute('src');
         vinylWrap.classList.remove('playing');
         btnPlayPause.textContent = '▶';
-        trackTitle.textContent = '挑一首歌，或者开启私人漫游';
-        trackArtist.textContent = '网易云搜歌 · 日推 · 歌单 · 实时歌词同步';
+        trackTitle.textContent = activePlatform === 'qq' ? '挑一首歌，或者打开猜你喜欢' : '挑一首歌，或者开启私人漫游';
+        trackArtist.textContent = `${pMeta.label}搜歌 · 推荐 · 歌单 · 实时歌词同步`;
         trackAlbum.textContent = '未在播放';
         qualityBadge.textContent = '待播';
         trialBadge.style.display = 'none';
@@ -1315,7 +1481,7 @@
 
       trackTitle.textContent = track.name || '未知曲目';
       trackArtist.textContent = track.artist || '未知歌手';
-      trackAlbum.textContent = track.album ? `专辑 · ${track.album}` : '网易云音乐';
+      trackAlbum.textContent = track.album ? `专辑 · ${track.album}` : pMeta.label;
       const meta = state.stream_meta || {};
       const lvMap = {
         jymaster: '超清母带',
@@ -1336,7 +1502,7 @@
       trialBadge.style.display = meta.is_trial ? 'inline-flex' : 'none';
 
       if (track.cover) {
-        const hdCover = track.cover + (track.cover.includes('?') ? '' : '?param=500y500');
+        const hdCover = formatCoverUrl(track.cover, 500);
         if (coverImg.src !== hdCover) coverImg.src = hdCover;
         ambientCover.style.backgroundImage = `url("${hdCover}")`;
       }
@@ -1345,19 +1511,20 @@
         renderLyrics(state.lyrics);
       }
 
-      // 切换曲目或切换音质时重新加载音频流（切音质时尽量保持原进度）
+      // 切换平台、切换曲目或切换音质时重新加载音频流（切音质时尽量保持原进度）
       const activeQuality = state.quality || 'lossless';
-      const songChanged = String(track.id) !== currentLoadedSongId;
+      const songChanged = String(track.id) !== currentLoadedSongId || activePlatform !== currentLoadedPlatform;
       const qualityChanged = !songChanged && (eventType === 'quality_change' || activeQuality !== currentLoadedQuality);
       if (songChanged || qualityChanged) {
         const resumePos = qualityChanged ? (audio.currentTime || state.position_sec || 0) : (state.position_sec || 0);
         currentLoadedSongId = String(track.id);
+        currentLoadedPlatform = activePlatform;
         currentLoadedQuality = activeQuality;
         if (songChanged) {
           endedGuardId = '';
           activeLyricIdx = -1;
         }
-        audio.src = `/api/stream/${encodeURIComponent(track.id)}?quality=${encodeURIComponent(activeQuality)}&v=${Date.now()}`;
+        audio.src = `/api/stream/${encodeURIComponent(track.id)}?platform=${encodeURIComponent(activePlatform)}&quality=${encodeURIComponent(activeQuality)}&v=${Date.now()}`;
         audio.load();
         if (resumePos > 0.5) {
           audio.addEventListener('loadedmetadata', function onMeta() {
@@ -1380,8 +1547,8 @@
           navigator.mediaSession.metadata = new MediaMetadata({
             title: track.name || '',
             artist: track.artist || '',
-            album: track.album || '网易云一起听',
-            artwork: track.cover ? [{ src: track.cover + '?param=512y512', sizes: '512x512', type: 'image/jpeg' }] : [],
+            album: track.album || `${pMeta.label}一起听`,
+            artwork: track.cover ? [{ src: formatCoverUrl(track.cover, 512), sizes: '512x512', type: 'image/jpeg' }] : [],
           });
         } catch (_) {}
       }
@@ -1480,6 +1647,7 @@
         lastReportAt = now;
         ws.send(JSON.stringify({
           type: 'progress',
+          platform: activePlatform,
           song_id: currentLoadedSongId,
           position_sec: cur,
           duration_sec: dur,
@@ -1550,6 +1718,22 @@
       await api('/api/control/mode', 'POST', { auto_recommend: next });
       showToast(next ? '已开启自动推荐续播' : '已关闭自动推荐续播');
     });
+    platformSwitch.addEventListener('click', async (ev) => {
+      const btn = ev.target.closest('.plat-btn');
+      if (!btn) return;
+      const target = btn.dataset.platform;
+      if (!target || target === activePlatform) return;
+      const targetMeta = getPlatMeta(target);
+      showToast(`正在切换到 ${targetMeta.label}…`);
+      try {
+        const res = await api('/api/platform', 'POST', { platform: target });
+        if (!res.ok) throw new Error(res.error || '切换平台失败');
+        showToast(`已切换到 ${res.platform_label}（下次打开默认进入此平台）`);
+      } catch (err) {
+        showToast('切换平台失败：' + err.message);
+      }
+    });
+
     qualitySelect.addEventListener('change', async () => {
       const q = qualitySelect.value;
       try {
@@ -1564,9 +1748,10 @@
     });
     document.getElementById('btnLike').addEventListener('click', async () => {
       if (!state || !state.current_track) return;
+      const pMeta = getPlatMeta(activePlatform);
       try {
         const res = await api('/api/like', 'POST', { song_id: state.current_track.id, like: true });
-        showToast(res.ok ? '已加入网易云红心喜欢 ♥' : (res.error || '需要先登录网易云'));
+        showToast(res.ok ? `已加入${pMeta.short}我喜欢 ♥` : (res.error || `需要先登录${pMeta.short}`));
       } catch (err) { showToast(err.message); }
     });
     document.getElementById('btnSimiRadio').addEventListener('click', () => startRadio('simi'));
@@ -1585,7 +1770,7 @@
     function songRowHtml(song, idx, mode = 'normal', displayIndex = null) {
       const realIdx = Number.isFinite(song._queue_index) ? song._queue_index : (displayIndex !== null ? displayIndex : idx);
       const isCur = state && state.current_track && String(state.current_track.id) === String(song.id) && (mode !== 'queue' || realIdx === state.current_index);
-      const cover = song.cover ? (song.cover + '?param=120y120') : '';
+      const cover = formatCoverUrl(song.cover, 120);
       const actions = mode === 'queue'
         ? `<button class="mini-btn" data-act="remove" data-idx="${realIdx}" type="button">移除</button>`
         : `<button class="mini-btn" data-act="next" data-idx="${idx}" type="button">下一首</button>`;
@@ -1736,11 +1921,16 @@
 
     async function loadDiscover() {
       const listEl = document.getElementById('discoverList');
-      listEl.innerHTML = '<div class="lyric-empty">正在拉取网易云推荐歌曲…</div>';
+      const pMeta = getPlatMeta(activePlatform);
+      listEl.innerHTML = `<div class="lyric-empty">正在拉取${pMeta.short}推荐歌曲…</div>`;
       try {
         const res = await api('/api/discover');
+        const rp = res.platform || activePlatform;
+        const rMeta = getPlatMeta(rp);
         discoverSongs = res.daily || [];
-        document.getElementById('discoverTitle').textContent = res.logged_in ? '每日推荐歌曲（按你的账号口味）' : '网易云热门新歌推荐';
+        document.getElementById('discoverTitle').textContent = res.logged_in
+          ? (rp === 'qq' ? 'QQ音乐每日30首（按你的账号口味）' : '每日推荐歌曲（按你的账号口味）')
+          : `${rMeta.label}热门新歌推荐`;
         listEl.innerHTML = discoverSongs.length
           ? discoverSongs.map((s, i) => songRowHtml(s, i)).join('')
           : '<div class="lyric-empty">暂时没有拉取到推荐歌曲</div>';
@@ -1751,7 +1941,9 @@
 
     async function startRadio(mode) {
       try {
-        showToast(mode === 'daily' ? '正在载入每日推荐…' : (mode === 'simi' ? '正在找相似风格的好歌…' : '正在开启私人漫游…'));
+        const fmMsg = activePlatform === 'qq' ? '正在开启 QQ 音乐猜你喜欢…' : '正在开启私人漫游…';
+        const dailyMsg = activePlatform === 'qq' ? '正在载入每日30首…' : '正在载入每日推荐…';
+        showToast(mode === 'daily' ? dailyMsg : (mode === 'simi' ? '正在找相似风格的好歌…' : fmMsg));
         const res = await api('/api/radio/start', 'POST', { mode });
         if (!res.ok) throw new Error(res.error || '开启失败');
         showToast('已开始自动推荐播放 ♪');
@@ -1802,12 +1994,12 @@
         const res = await api('/api/playlists');
         const pls = res.playlists || [];
         if (!pls.length) {
-          grid.innerHTML = '<div class="lyric-empty">暂无歌单，登录网易云账号后可显示你的全部歌单</div>';
+          grid.innerHTML = `<div class="lyric-empty">暂无歌单，登录${getPlatMeta(activePlatform).label}账号后可显示你的全部歌单</div>`;
           return;
         }
         grid.innerHTML = `<div class="playlist-grid">${pls.map((p) => `
           <button class="pl-card" data-pid="${esc(p.id)}" data-pname="${esc(p.name)}" type="button">
-            <img src="${esc((p.cover || '') + '?param=140y140')}" loading="lazy" alt="" />
+            <img src="${esc(formatCoverUrl(p.cover || '', 140))}" loading="lazy" alt="" />
             <div style="min-width:0;flex:1;">
               <div class="pl-name">${esc(p.name)}</div>
               <div class="pl-sub">${p.track_count || 0} 首${p.creator ? ' · ' + esc(p.creator) : ''}</div>
@@ -1919,7 +2111,7 @@
       document.getElementById('playlistTracks').style.display = 'none';
       document.getElementById('playlistGrid').style.display = 'flex';
       document.getElementById('btnBackPlaylists').style.display = 'none';
-      document.getElementById('playlistHeader').textContent = '我的网易云歌单 & 推荐歌单';
+      document.getElementById('playlistHeader').textContent = getPlatMeta(activePlatform).playlistHeader;
     });
 
     // ================= 扫码 & Cookie 登录 =================
@@ -1932,21 +2124,25 @@
     }
     async function startQrLogin() {
       clearInterval(qrTimer);
-      document.getElementById('qrStatus').textContent = '正在生成网易云二维码…';
+      const loginPlat = activePlatform;
+      const pMeta = getPlatMeta(loginPlat);
+      document.getElementById('qrStatus').textContent = `正在生成${pMeta.label}二维码…`;
       try {
-        const res = await api('/api/auth/qr/create', 'POST', {});
+        const res = await api('/api/auth/qr/create', 'POST', { platform: loginPlat });
         if (!res.ok) throw new Error(res.error || '生成失败');
         qrKey = res.key;
         document.getElementById('qrImg').src = res.qr_image;
-        document.getElementById('qrStatus').textContent = '请打开网易云音乐 App 扫一扫登录';
+        document.getElementById('qrStatus').textContent = res.hint || (loginPlat === 'qq'
+          ? '请打开手机 QQ 扫一扫登录 QQ 音乐'
+          : '请打开网易云音乐 App 扫一扫登录');
         qrTimer = setInterval(async () => {
           if (!qrKey) return;
           try {
-            const chk = await api('/api/auth/qr/check?key=' + encodeURIComponent(qrKey));
+            const chk = await api(`/api/auth/qr/check?key=${encodeURIComponent(qrKey)}&platform=${encodeURIComponent(loginPlat)}`);
             document.getElementById('qrStatus').textContent = chk.message || '';
             if (chk.code === 803) {
               clearInterval(qrTimer);
-              showToast('网易云登录成功 ♪');
+              showToast(`${pMeta.label}登录成功 ♪`);
               closeLoginModal();
               document.getElementById('playlistGrid').dataset.loaded = '';
               loadDiscover();
@@ -1961,9 +2157,18 @@
     }
 
     btnLogin.addEventListener('click', () => {
+      const pMeta = getPlatMeta(activePlatform);
+      document.getElementById('loginModalTitle').textContent = `连接${pMeta.label}账号`;
+      document.getElementById('cookieSummaryText').textContent = pMeta.cookieSummary;
+      document.getElementById('cookieInput').placeholder = pMeta.cookiePlaceholder;
+      document.getElementById('cookieInput').value = '';
       loginModal.classList.add('show');
       if (state && state.logged_in && state.profile) {
-        document.getElementById('accountSummary').textContent = `当前已登录：${state.profile.nickname}（UID: ${state.profile.user_id}），扫码或保存新 Cookie 可切换账号。`;
+        document.getElementById('accountSummary').textContent = `当前已登录 ${pMeta.label}：${state.profile.nickname}（ID: ${state.profile.user_id}），扫码或保存新 Cookie 可切换账号。`;
+      } else {
+        document.getElementById('accountSummary').textContent = activePlatform === 'qq'
+          ? '登录 QQ 音乐后可同步「我喜欢」、自建/收藏歌单、每日30首与绿钻无损曲库。'
+          : '登录网易云后可听 VIP 完整曲库、拉取每日推荐、私人漫游与个人歌单。';
       }
       startQrLogin();
     });
@@ -1974,21 +2179,25 @@
     document.getElementById('btnSaveCookie').addEventListener('click', async () => {
       const ck = document.getElementById('cookieInput').value.trim();
       if (!ck) return showToast('请先粘贴 Cookie');
+      const pMeta = getPlatMeta(activePlatform);
       try {
-        const res = await api('/api/auth/cookie', 'POST', { cookie: ck });
+        const res = await api('/api/auth/cookie', 'POST', { cookie: ck, platform: activePlatform });
         if (res.logged_in) {
-          showToast('Cookie 登录成功：' + (res.profile?.nickname || '已连接'));
+          showToast(`${pMeta.label} Cookie 登录成功：` + (res.profile?.nickname || '已连接'));
           closeLoginModal();
           document.getElementById('playlistGrid').dataset.loaded = '';
           loadDiscover();
         } else {
-          showToast('Cookie 无效或已过期，请检查是否包含 MUSIC_U');
+          showToast(activePlatform === 'qq'
+            ? 'Cookie 无效或已过期，请检查是否包含 uin 与 qm_keyst'
+            : 'Cookie 无效或已过期，请检查是否包含 MUSIC_U');
         }
       } catch (err) { showToast(err.message); }
     });
     document.getElementById('btnLogout').addEventListener('click', async () => {
-      await api('/api/auth/logout', 'POST', {});
-      showToast('已退出网易云账号');
+      const pMeta = getPlatMeta(activePlatform);
+      await api('/api/auth/logout', 'POST', { platform: activePlatform });
+      showToast(`已退出${pMeta.label}账号`);
       closeLoginModal();
     });
 

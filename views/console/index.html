@@ -73,8 +73,8 @@
     <div class="card">
       <div class="head">
         <div>
-          <div class="title">♪ 一起听歌 · 网易云同步工作台</div>
-          <div class="sub">实时歌词滚动 · 搜歌选歌 · 日推/私人漫游自动续播 · 对话上下文实时感知</div>
+          <div class="title">♪ 一起听歌 · 网易云 / QQ音乐双平台工作台</div>
+          <div class="sub">自由切换并记住上次平台 · 实时歌词滚动 · 搜歌选歌 · 日推/漫游自动续播 · 对话上下文实时感知</div>
         </div>
         <div style="display:flex;gap:8px;">
           <a id="openPlayer" class="btn" href="#" target="_blank" rel="noopener">打开一起听歌网页 ↗</a>
@@ -83,7 +83,7 @@
       </div>
       <div class="grid">
         <div class="stat"><div class="stat-k">网页端口</div><div id="stPort" class="stat-v">-</div></div>
-        <div class="stat"><div class="stat-k">网易云账号</div><div id="stLogin" class="stat-v">-</div></div>
+        <div class="stat"><div class="stat-k">当前平台 & 账号</div><div id="stLogin" class="stat-v">-</div></div>
         <div class="stat"><div class="stat-k">当前播放</div><div id="stTrack" class="stat-v">-</div></div>
         <div class="stat"><div class="stat-k">网页在线端 / 队列</div><div id="stClients" class="stat-v">-</div></div>
       </div>
@@ -94,6 +94,13 @@
       <div class="grid">
         <div class="field"><label for="cfgPort">独立网页端口</label><input id="cfgPort" type="number" min="1" max="65535" /></div>
         <div class="field"><label for="cfgPublic">外部访问 URL（可选）</label><input id="cfgPublic" type="text" placeholder="留空自动按当前域名+端口拼接" /></div>
+        <div class="field">
+          <label for="cfgPlatform">当前 / 默认平台（下次进入默认使用上次平台）</label>
+          <select id="cfgPlatform">
+            <option value="netease">网易云音乐 (netease)</option>
+            <option value="qq">QQ音乐 (qq)</option>
+          </select>
+        </div>
         <div class="field">
           <label for="cfgQuality">默认首选音质（不可用时自动降级取最高）</label>
           <select id="cfgQuality">

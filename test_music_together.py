@@ -192,3 +192,93 @@ async def test_live_netease_connectivity():
             )
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+async def test_platform_switch_and_persist_last_used(tmp_path: Path):
+    """切换平台时独立保存各自队列与进度，重启后默认恢复上次使用的平台。"""
+    room = MusicRoomService(
+        data_dir=tmp_path,
+        import_cookie_from_link_parser=False,
+        default_platform="netease",
+    )
+    assert room.platform == "netease"
+
+    room.clients["netease"].get_lyrics = AsyncMock(return_value={"song_id": "101", "lines": [], "instrumental": False})
+    room.clients["netease"].get_song_url = AsyncMock(
+        return_value={"ok": True, "song_id": "101", "url": "https://example.com/101.mp3", "level": "lossless", "br": 999000, "is_trial": False, "type": "flac"}
+    )
+    room.clients["qq"].get_lyrics = AsyncMock(return_value={"song_id": "003aAYrm3GE0Ac", "lines": [], "instrumental": False})
+    room.clients["qq"].get_song_url = AsyncMock(
+        return_value={"ok": True, "song_id": "003aAYrm3GE0Ac", "url": "https://example.com/qq.mp3", "level": "higher", "br": 128000, "is_trial": False, "type": "mp3"}
+    )
+
+    await room.play_track({"id": "101", "name": "网易云曲目", "artist": "歌手A", "duration_sec": 200.0}, actor="测试")
+    assert room.current_track["id"] == "101"
+
+    sw = await room.switch_platform("qq", actor="测试")
+    assert sw["ok"] is True
+    assert room.platform == "qq"
+    assert room.current_track is None
+
+    await room.play_track({"id": "003aAYrm3GE0Ac", "name": "稻香", "artist": "周杰伦", "duration_sec": 223.0}, actor="测试")
+    assert room.current_track["id"] == "003aAYrm3GE0Ac"
+
+    # 切回网易云应恢复之前的队列
+    await room.switch_platform("netease", actor="测试")
+    assert room.platform == "netease"
+    assert room.current_track["id"] == "101"
+
+    # 再切到 QQ 音乐后重新实例化，应默认直接进入 QQ 音乐并保留队列
+    await room.switch_platform("qq", actor="测试")
+    room2 = MusicRoomService(
+        data_dir=tmp_path,
+        import_cookie_from_link_parser=False,
+        default_platform="netease",
+    )
+    assert room2.platform == "qq"
+    assert room2.current_track is not None
+    assert room2.current_track["id"] == "003aAYrm3GE0Ac"
+
+
+@pytest.mark.asyncio
+async def test_live_qq_music_connectivity():
+    """真实联网验证 QQ 音乐搜索、歌词、每日30首、猜你喜欢、相似歌曲、个人歌单与音频直链。"""
+    from astrbot_plugin_music_together.qq_client import QQMusicClient
+
+    cookie = os.environ.get("QQ_MUSIC_TEST_COOKIE", "").strip()
+
+    client = QQMusicClient(cookie=cookie)
+    try:
+        songs = await client.search_songs("稻香 周杰伦", limit=5)
+        assert len(songs) >= 1
+        sid = songs[0]["id"]
+        assert songs[0]["platform"] == "qq"
+
+        lrc = await client.get_lyrics(sid)
+        assert isinstance(lrc.get("lines"), list) and len(lrc["lines"]) > 5
+
+        url_info = await client.get_song_url(sid, level="lossless")
+        assert url_info.get("ok") is True and str(url_info.get("url", "")).startswith("http")
+
+        simi = await client.get_similar_songs(sid)
+        assert len(simi) >= 1
+
+        daily = await client.get_daily_recommend()
+        assert len(daily) >= 1
+
+        fm = await client.get_personal_fm()
+        assert len(fm) >= 1
+
+        rec_pl = await client.get_recommend_playlists(limit=6)
+        assert len(rec_pl) >= 1
+
+        if client.has_login_cookie:
+            acc = await client.get_account_status()
+            assert acc["logged_in"] is True
+            mine = await client.get_user_playlists(str(acc["profile"]["user_id"]))
+            assert len(mine) >= 1
+            pl_detail = await client.get_playlist_tracks(mine[0]["id"], limit=20)
+            assert pl_detail.get("playlist") is not None
+    finally:
+        await client.close()
