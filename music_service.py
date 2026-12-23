@@ -1,0 +1,1035 @@
+"""一起听歌实时状态机与推荐续播服务。"""
+from __future__ import annotations
+
+import asyncio
+import json
+import random
+import time
+from pathlib import Path
+from typing import Any
+
+from astrbot.api import logger
+
+from .netease_client import (
+    QUALITY_LABELS,
+    NeteaseClient,
+    normalize_quality_level,
+)
+
+
+def format_mmss(sec: float) -> str:
+    s = max(0, int(round(sec or 0)))
+    m, r = divmod(s, 60)
+    return f"{m:02d}:{r:02d}"
+
+
+class MusicRoomService:
+    """管理共享播放器状态、歌单队列、自动推荐续播、歌词同步与 WebSocket 广播。"""
+
+    MAX_QUEUE_SIZE = 10000
+    SNAPSHOT_QUEUE_WINDOW = 120
+
+    def __init__(
+        self,
+        *,
+        data_dir: Path,
+        default_quality: str = "lossless",
+        auto_recommend_enabled: bool = True,
+        import_cookie_from_link_parser: bool = True,
+    ) -> None:
+        self.data_dir = Path(data_dir)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.auth_file = self.data_dir / "netease_auth.json"
+        self.state_file = self.data_dir / "room_state.json"
+
+        self.default_quality = normalize_quality_level(default_quality, default="lossless")
+        self.client = NeteaseClient()
+        self.profile: dict[str, Any] | None = None
+        self.logged_in: bool = False
+
+        # 播放器状态
+        self.queue: list[dict[str, Any]] = []
+        self.current_index: int = -1
+        self.is_playing: bool = False
+        self.position_sec: float = 0.0
+        self.duration_sec: float = 0.0
+        self.position_updated_at: float = time.time()
+        self.play_mode: str = "sequence"  # sequence | repeat_one | shuffle
+        self.auto_recommend: bool = bool(auto_recommend_enabled)
+        self.recommend_source: str = "auto"  # auto(相似+漫游) | fm(私人漫游) | daily(每日推荐)
+        self.last_action_by: str = ""
+        self.last_action_note: str = ""
+        self.last_activity_at: float = 0.0
+        self.history: list[dict[str, Any]] = []
+        self.current_lyrics: dict[str, Any] = {"song_id": "", "lines": [], "instrumental": False}
+        self.current_stream_meta: dict[str, Any] = {}
+        self._queue_version: int = 0
+
+        self._lock = asyncio.Lock()
+        self._ws_clients: set[Any] = set()
+        self._state_version: int = 0
+
+        self._load_auth(import_from_link_parser=import_cookie_from_link_parser)
+        self._load_state()
+
+    # ================= 持久化 =================
+
+    def _load_auth(self, *, import_from_link_parser: bool = True) -> None:
+        cookie = ""
+        if self.auth_file.exists():
+            try:
+                data = json.loads(self.auth_file.read_text(encoding="utf-8"))
+                cookie = str(data.get("cookie") or "").strip()
+                prof = data.get("profile")
+                if isinstance(prof, dict):
+                    self.profile = prof
+            except Exception as exc:
+                logger.warning(f"[MusicTogether] 读取登录态失败: {exc}")
+
+        if not cookie and import_from_link_parser:
+            candidate = self.data_dir.parent.parent / "config" / "astrbot_plugin_link_context_parser_config.json"
+            if candidate.exists():
+                try:
+                    cfg = json.loads(candidate.read_text(encoding="utf-8-sig"))
+                    imported = str(((cfg.get("cookies") or {}).get("netease_music_cookies")) or "").strip()
+                    if imported and "MUSIC_U=" in imported:
+                        cookie = imported
+                        logger.info("[MusicTogether] 已自动复用链接解析插件的网易云 Cookie")
+                except Exception as exc:
+                    logger.debug(f"[MusicTogether] 尝试复用网易云 Cookie 失败: {exc}")
+
+        if cookie:
+            self.client.set_cookie(cookie)
+            self.logged_in = self.client.has_login_cookie
+
+    def save_auth(self) -> None:
+        payload = {
+            "cookie": self.client.cookie_string,
+            "profile": self.profile,
+            "updated_at": time.time(),
+        }
+        self.auth_file.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def _load_state(self) -> None:
+        if not self.state_file.exists():
+            return
+        try:
+            data = json.loads(self.state_file.read_text(encoding="utf-8"))
+            if isinstance(data.get("queue"), list):
+                self.queue = data["queue"][: self.MAX_QUEUE_SIZE]
+            self.current_index = int(data.get("current_index", -1))
+            if self.current_index >= len(self.queue):
+                self.current_index = len(self.queue) - 1
+            self.play_mode = str(data.get("play_mode") or "sequence")
+            if "auto_recommend" in data:
+                self.auto_recommend = bool(data["auto_recommend"])
+            self.recommend_source = str(data.get("recommend_source") or "auto")
+            if data.get("quality"):
+                self.default_quality = normalize_quality_level(data.get("quality"), default=self.default_quality)
+            if isinstance(data.get("history"), list):
+                self.history = data["history"][:60]
+        except Exception as exc:
+            logger.warning(f"[MusicTogether] 读取播放状态失败: {exc}")
+
+    def _save_state(self) -> None:
+        try:
+            payload = {
+                "queue": self.queue[: self.MAX_QUEUE_SIZE],
+                "current_index": self.current_index,
+                "play_mode": self.play_mode,
+                "auto_recommend": self.auto_recommend,
+                "recommend_source": self.recommend_source,
+                "quality": self.default_quality,
+                "history": self.history[:60],
+                "updated_at": time.time(),
+            }
+            self.state_file.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception as exc:
+            logger.debug(f"[MusicTogether] 保存播放状态失败: {exc}")
+
+    @staticmethod
+    def _is_stub_track(track: dict[str, Any] | None) -> bool:
+        if not isinstance(track, dict):
+            return True
+        if track.get("_stub"):
+            return True
+        name = str(track.get("name") or "").strip()
+        return (not name) or name.startswith("加载中")
+
+    async def _hydrate_queue_indices(self, indices: list[int]) -> None:
+        """按需将队列中尚未补全信息的轻量占位曲目（仅含 id）补齐为歌名/歌手/封面等元数据。"""
+        need_map: dict[str, list[int]] = {}
+        for idx in indices:
+            if 0 <= idx < len(self.queue):
+                item = self.queue[idx]
+                sid = str(item.get("id") or "").strip()
+                if sid and self._is_stub_track(item):
+                    need_map.setdefault(sid, []).append(idx)
+        if not need_map:
+            return
+        details = await self.client.get_song_detail(list(need_map.keys()))
+        by_id = {str(d.get("id")): d for d in details if d.get("id")}
+        for sid, idx_list in need_map.items():
+            detail = by_id.get(sid)
+            if not detail:
+                continue
+            for idx in idx_list:
+                if 0 <= idx < len(self.queue) and str(self.queue[idx].get("id")) == sid:
+                    src = self.queue[idx].get("source") or "playlist"
+                    hydrated = dict(detail)
+                    hydrated["source"] = src
+                    self.queue[idx] = hydrated
+
+    async def get_queue_slice(self, offset: int = 0, limit: int = 80) -> dict[str, Any]:
+        """分页读取播放队列；如遇尚未加载详情的占位项，自动为本页补齐歌名/歌手/封面。"""
+        off = max(0, int(offset or 0))
+        lim = max(1, min(300, int(limit or 80)))
+        async with self._lock:
+            total = len(self.queue)
+            end = min(total, off + lim)
+            if off < end:
+                await self._hydrate_queue_indices(list(range(off, end)))
+            items = [dict(self.queue[i], _queue_index=i) for i in range(off, end)]
+            return {
+                "ok": True,
+                "total": total,
+                "offset": off,
+                "limit": lim,
+                "has_more": end < total,
+                "current_index": self.current_index,
+                "queue_version": self._queue_version,
+                "items": items,
+            }
+
+    # ================= 登录状态刷新 =================
+
+    async def refresh_account(self) -> dict[str, Any]:
+        status = await self.client.get_account_status()
+        self.logged_in = bool(status.get("logged_in"))
+        self.profile = status.get("profile") if self.logged_in else None
+        self.save_auth()
+        await self.broadcast_state()
+        return {"logged_in": self.logged_in, "profile": self.profile}
+
+    async def set_cookie_and_verify(self, raw_cookie: str) -> dict[str, Any]:
+        self.client.set_cookie(raw_cookie)
+        res = await self.refresh_account()
+        return res
+
+    async def logout(self) -> dict[str, Any]:
+        self.client.set_cookie("")
+        self.logged_in = False
+        self.profile = None
+        self.save_auth()
+        await self.broadcast_state()
+        return {"logged_in": False, "profile": None}
+
+    # ================= 当前进度与歌词计算 =================
+
+    @property
+    def current_track(self) -> dict[str, Any] | None:
+        if 0 <= self.current_index < len(self.queue):
+            return self.queue[self.current_index]
+        return None
+
+    def estimated_position_sec(self) -> float:
+        pos = float(self.position_sec or 0.0)
+        if self.is_playing:
+            elapsed = max(0.0, time.time() - float(self.position_updated_at or time.time()))
+            pos += elapsed
+        dur = self.effective_duration_sec()
+        if dur > 0:
+            pos = min(pos, dur)
+        return round(max(0.0, pos), 2)
+
+    def effective_duration_sec(self) -> float:
+        if self.duration_sec and self.duration_sec > 0:
+            return float(self.duration_sec)
+        track = self.current_track
+        if track and track.get("duration_sec"):
+            return float(track["duration_sec"])
+        return 0.0
+
+    def get_lyric_window(self, pos_sec: float | None = None, radius: int = 2) -> dict[str, Any]:
+        lines = self.current_lyrics.get("lines") or []
+        if not lines:
+            return {
+                "current_index": -1,
+                "current_line": "",
+                "current_tline": "",
+                "nearby": [],
+                "instrumental": bool(self.current_lyrics.get("instrumental")),
+            }
+        pos = self.estimated_position_sec() if pos_sec is None else float(pos_sec)
+        idx = -1
+        for i, item in enumerate(lines):
+            if float(item.get("time_sec", 0.0)) <= pos + 0.35:
+                idx = i
+            else:
+                break
+        if idx < 0:
+            idx = 0
+        start = max(0, idx - radius)
+        end = min(len(lines), idx + radius + 1)
+        nearby = []
+        for i in range(start, end):
+            row = lines[i]
+            nearby.append(
+                {
+                    "index": i,
+                    "is_current": i == idx,
+                    "time": format_mmss(row.get("time_sec", 0.0)),
+                    "text": row.get("text", ""),
+                    "ttext": row.get("ttext", ""),
+                }
+            )
+        cur = lines[idx]
+        return {
+            "current_index": idx,
+            "current_line": cur.get("text", ""),
+            "current_tline": cur.get("ttext", ""),
+            "nearby": nearby,
+            "instrumental": False,
+        }
+
+    # ================= 状态快照 & WS 广播 =================
+
+    def build_snapshot(self, *, include_lyrics: bool = True, include_full_queue: bool = False) -> dict[str, Any]:
+        track = self.current_track
+        pos = self.estimated_position_sec()
+        dur = self.effective_duration_sec()
+        lyric_win = self.get_lyric_window(pos)
+        total_q = len(self.queue)
+        if include_full_queue or total_q <= self.SNAPSHOT_QUEUE_WINDOW:
+            queue_payload = [dict(t, _queue_index=i) for i, t in enumerate(self.queue)]
+            queue_window_offset = 0
+        else:
+            half = self.SNAPSHOT_QUEUE_WINDOW // 2
+            cur = max(0, self.current_index)
+            start = max(0, min(cur - half, total_q - self.SNAPSHOT_QUEUE_WINDOW))
+            end = min(total_q, start + self.SNAPSHOT_QUEUE_WINDOW)
+            queue_payload = [dict(self.queue[i], _queue_index=i) for i in range(start, end)]
+            queue_window_offset = start
+        snap: dict[str, Any] = {
+            "version": self._state_version,
+            "queue_version": self._queue_version,
+            "server_time": time.time(),
+            "online_clients": len(self._ws_clients),
+            "logged_in": self.logged_in,
+            "profile": self.profile,
+            "current_index": self.current_index,
+            "current_track": track,
+            "is_playing": self.is_playing,
+            "position_sec": pos,
+            "position_text": format_mmss(pos),
+            "duration_sec": dur,
+            "duration_text": format_mmss(dur),
+            "play_mode": self.play_mode,
+            "auto_recommend": self.auto_recommend,
+            "recommend_source": self.recommend_source,
+            "quality": self.default_quality,
+            "quality_label": QUALITY_LABELS.get(self.default_quality, self.default_quality),
+            "last_action_by": self.last_action_by,
+            "last_action_note": self.last_action_note,
+            "last_activity_at": self.last_activity_at,
+            "stream_meta": self.current_stream_meta,
+            "lyric_window": lyric_win,
+            "queue": queue_payload,
+            "queue_total": total_q,
+            "queue_window_offset": queue_window_offset,
+            "history": self.history[:20],
+        }
+        if include_lyrics:
+            snap["lyrics"] = self.current_lyrics
+        return snap
+
+    def register_ws(self, ws: Any) -> None:
+        self._ws_clients.add(ws)
+
+    def unregister_ws(self, ws: Any) -> None:
+        self._ws_clients.discard(ws)
+
+    async def broadcast_state(self, *, event_type: str = "state", extra: dict[str, Any] | None = None) -> None:
+        self._state_version += 1
+        if not self._ws_clients:
+            return
+        payload = {
+            "type": event_type,
+            "state": self.build_snapshot(include_lyrics=True),
+        }
+        if extra:
+            payload["extra"] = extra
+        dead = []
+        for ws in list(self._ws_clients):
+            try:
+                await ws.send_json(payload)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self._ws_clients.discard(ws)
+
+    # ================= 核心播放控制 =================
+
+    async def _prepare_current_track_assets(self) -> None:
+        if 0 <= self.current_index < len(self.queue):
+            # 确保当前歌曲和前后几首待播都具备完整歌名/歌手/封面，同时仅当前这首拉音频与歌词
+            prefetch = [
+                i
+                for i in range(max(0, self.current_index - 1), min(len(self.queue), self.current_index + 6))
+                if self._is_stub_track(self.queue[i])
+            ]
+            if prefetch:
+                await self._hydrate_queue_indices(prefetch)
+        track = self.current_track
+        if not track:
+            self.current_lyrics = {"song_id": "", "lines": [], "instrumental": False}
+            self.current_stream_meta = {}
+            return
+        sid = str(track.get("id") or "")
+        if not sid:
+            return
+        if not self.duration_sec and track.get("duration_sec"):
+            self.duration_sec = float(track.get("duration_sec") or 0.0)
+        lyrics_task = self.client.get_lyrics(sid)
+        url_task = self.client.get_song_url(sid, level=self.default_quality)
+        lyrics, stream_info = await asyncio.gather(lyrics_task, url_task)
+        self.current_lyrics = lyrics
+        self.current_stream_meta = {
+            "song_id": sid,
+            "requested_level": stream_info.get("requested_level", self.default_quality),
+            "level": stream_info.get("level", ""),
+            "level_label": stream_info.get("level_label", ""),
+            "downgraded": bool(stream_info.get("downgraded", False)),
+            "br": stream_info.get("br", 0),
+            "is_trial": bool(stream_info.get("is_trial", False)),
+            "type": stream_info.get("type", "mp3"),
+            "mime_type": stream_info.get("mime_type", "audio/mpeg"),
+        }
+
+    def _record_history(self, track: dict[str, Any]) -> None:
+        if not track or not track.get("id"):
+            return
+        sid = str(track["id"])
+        self.history = [h for h in self.history if str(h.get("id")) != sid]
+        entry = dict(track)
+        entry["played_at"] = time.time()
+        self.history.insert(0, entry)
+        self.history = self.history[:60]
+
+    async def play_playlist_all(
+        self,
+        playlist_id: str,
+        *,
+        start_song_id: str = "",
+        actor: str = "用户",
+    ) -> dict[str, Any]:
+        """一键载入整张歌单的全部歌曲（支持上千首不截断）：立即加载前 100 首与起播曲目附近，其余以轻量 ID 挂入队列按需补全。"""
+        overview = await self.client.get_playlist_overview(playlist_id)
+        pl_meta = overview.get("playlist")
+        track_ids: list[str] = list(overview.get("track_ids") or [])
+        initial_tracks: dict[str, dict[str, Any]] = overview.get("initial_tracks") or {}
+        if not pl_meta or not track_ids:
+            return {"ok": False, "error": "歌单为空或无法读取"}
+
+        # 去重保持原序，最多 MAX_QUEUE_SIZE 首
+        dedup_ids = list(dict.fromkeys(track_ids))[: self.MAX_QUEUE_SIZE]
+        start_idx = 0
+        start_sid = str(start_song_id or "").strip()
+        if start_sid and start_sid in dedup_ids:
+            start_idx = dedup_ids.index(start_sid)
+
+        # 首屏立即补齐：从 start_idx 附近 + 前 80 首，其余保持轻量占位按需补全
+        eager_set: list[str] = []
+        for idx in list(range(0, min(len(dedup_ids), 80))) + list(
+            range(max(0, start_idx - 10), min(len(dedup_ids), start_idx + 40))
+        ):
+            sid = dedup_ids[idx]
+            if sid not in initial_tracks and sid not in self.client._track_detail_cache:
+                eager_set.append(sid)
+        if eager_set:
+            await self.client.get_song_detail(list(dict.fromkeys(eager_set)))
+
+        new_q: list[dict[str, Any]] = []
+        for sid in dedup_ids:
+            item = initial_tracks.get(sid) or self.client._track_detail_cache.get(sid)
+            if item:
+                t = dict(item)
+                t["source"] = "playlist"
+                new_q.append(t)
+            else:
+                new_q.append(
+                    {
+                        "id": sid,
+                        "name": "",
+                        "artist": "",
+                        "album": "",
+                        "cover": "",
+                        "duration_ms": 0,
+                        "duration_sec": 0.0,
+                        "fee": 0,
+                        "vip": False,
+                        "source": "playlist",
+                        "_stub": True,
+                    }
+                )
+
+        async with self._lock:
+            self.queue = new_q
+            self.current_index = start_idx
+            self._queue_version += 1
+            self.is_playing = True
+            self.position_sec = 0.0
+            cur_track = self.queue[self.current_index]
+            self.duration_sec = float(cur_track.get("duration_sec") or 0.0)
+            self.position_updated_at = time.time()
+            self.last_activity_at = time.time()
+            self.last_action_by = actor
+            pl_name = str(pl_meta.get("name") or playlist_id)
+            self.last_action_note = f"{actor}载入了歌单《{pl_name}》（共 {len(self.queue)} 首）"
+            await self._prepare_current_track_assets()
+            if self.current_track:
+                self._record_history(self.current_track)
+            self._save_state()
+
+        await self.broadcast_state(event_type="track_change", extra={"command": "play_playlist", "actor": actor})
+        return {
+            "ok": True,
+            "playlist": pl_meta,
+            "loaded_count": len(new_q),
+            "current_track": self.current_track,
+            "state": self.build_snapshot(include_lyrics=False),
+        }
+
+    async def play_track(
+        self,
+        track: dict[str, Any],
+        *,
+        actor: str = "用户",
+        note: str = "",
+        replace_queue: bool = False,
+        extra_tracks: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        async with self._lock:
+            sid = str(track.get("id") or "").strip()
+            if not sid:
+                return {"ok": False, "error": "曲目缺少有效 ID"}
+
+            if replace_queue:
+                new_q = [track]
+                if extra_tracks:
+                    seen = {sid}
+                    for item in extra_tracks:
+                        tid = str(item.get("id") or "")
+                        if tid and tid not in seen:
+                            seen.add(tid)
+                            new_q.append(item)
+                self.queue = new_q[: self.MAX_QUEUE_SIZE]
+                self.current_index = 0
+                self._queue_version += 1
+            else:
+                existing_idx = next((i for i, t in enumerate(self.queue) if str(t.get("id")) == sid), -1)
+                if existing_idx >= 0:
+                    self.current_index = existing_idx
+                else:
+                    insert_pos = self.current_index + 1 if 0 <= self.current_index < len(self.queue) else len(self.queue)
+                    self.queue.insert(insert_pos, track)
+                    self.current_index = insert_pos
+                    self._queue_version += 1
+                if extra_tracks:
+                    seen = {str(t.get("id")) for t in self.queue}
+                    added_extra = False
+                    for item in extra_tracks:
+                        tid = str(item.get("id") or "")
+                        if tid and tid not in seen:
+                            seen.add(tid)
+                            self.queue.append(item)
+                            added_extra = True
+                    if added_extra:
+                        self._queue_version += 1
+                self.queue = self.queue[: self.MAX_QUEUE_SIZE]
+
+            self.is_playing = True
+            self.position_sec = 0.0
+            self.duration_sec = float(track.get("duration_sec") or 0.0)
+            self.position_updated_at = time.time()
+            self.last_activity_at = time.time()
+            self.last_action_by = actor
+            self.last_action_note = note or f"{actor}点了《{track.get('name')}》"
+            self._record_history(track)
+            await self._prepare_current_track_assets()
+            self._save_state()
+
+        await self.broadcast_state(event_type="track_change", extra={"command": "play_track", "actor": actor})
+        return {"ok": True, "state": self.build_snapshot(include_lyrics=False)}
+
+    async def play_index(self, index: int, *, actor: str = "用户") -> dict[str, Any]:
+        async with self._lock:
+            if not self.queue:
+                return {"ok": False, "error": "播放列表为空"}
+            if index < 0 or index >= len(self.queue):
+                return {"ok": False, "error": "索引超出范围"}
+            self.current_index = index
+            if self._is_stub_track(self.queue[index]):
+                await self._hydrate_queue_indices([index])
+            track = self.queue[index]
+            self.is_playing = True
+            self.position_sec = 0.0
+            self.duration_sec = float(track.get("duration_sec") or 0.0)
+            self.position_updated_at = time.time()
+            self.last_activity_at = time.time()
+            self.last_action_by = actor
+            self.last_action_note = f"{actor}切换到《{track.get('name')}》"
+            self._record_history(track)
+            await self._prepare_current_track_assets()
+            self._save_state()
+
+        await self.broadcast_state(event_type="track_change", extra={"command": "play_index", "actor": actor})
+        return {"ok": True, "state": self.build_snapshot(include_lyrics=False)}
+
+    async def enqueue_tracks(
+        self,
+        tracks: list[dict[str, Any]],
+        *,
+        play_next: bool = False,
+        actor: str = "用户",
+    ) -> dict[str, Any]:
+        added = 0
+        auto_started = False
+        async with self._lock:
+            seen = {str(t.get("id")) for t in self.queue}
+            insert_at = self.current_index + 1 if (play_next and 0 <= self.current_index < len(self.queue)) else len(self.queue)
+            for item in tracks:
+                tid = str(item.get("id") or "")
+                if not tid or tid in seen:
+                    continue
+                seen.add(tid)
+                self.queue.insert(insert_at, item)
+                insert_at += 1
+                added += 1
+            self.queue = self.queue[: self.MAX_QUEUE_SIZE]
+            if added:
+                self._queue_version += 1
+            if self.current_index < 0 and self.queue:
+                self.current_index = 0
+                self.is_playing = True
+                self.position_sec = 0.0
+                self.duration_sec = float(self.queue[0].get("duration_sec") or 0.0)
+                self.position_updated_at = time.time()
+                self._record_history(self.queue[0])
+                await self._prepare_current_track_assets()
+                auto_started = True
+            self.last_activity_at = time.time()
+            self.last_action_by = actor
+            if added:
+                self.last_action_note = f"{actor}加入了 {added} 首歌曲"
+            self._save_state()
+
+        await self.broadcast_state(
+            event_type="track_change" if auto_started else "state",
+            extra={"command": "enqueue", "added": added, "actor": actor},
+        )
+        return {"ok": True, "added": added, "auto_started": auto_started, "queue_len": len(self.queue)}
+
+    async def remove_from_queue(self, index: int, *, actor: str = "用户") -> dict[str, Any]:
+        track_changed = False
+        async with self._lock:
+            if index < 0 or index >= len(self.queue):
+                return {"ok": False, "error": "索引超出范围"}
+            removed = self.queue.pop(index)
+            if not self.queue:
+                self.current_index = -1
+                self.is_playing = False
+                self.position_sec = 0.0
+                self.duration_sec = 0.0
+                self.current_lyrics = {"song_id": "", "lines": [], "instrumental": False}
+                track_changed = True
+            elif index < self.current_index:
+                self.current_index -= 1
+            elif index == self.current_index:
+                if self.current_index >= len(self.queue):
+                    self.current_index = len(self.queue) - 1
+                self.position_sec = 0.0
+                self.position_updated_at = time.time()
+                await self._prepare_current_track_assets()
+                track_changed = True
+            self.last_action_by = actor
+            self.last_action_note = f"{actor}移除了《{removed.get('name')}》"
+            self.last_activity_at = time.time()
+            self._queue_version += 1
+            self._save_state()
+        await self.broadcast_state(event_type="track_change" if track_changed else "state")
+        return {"ok": True, "removed": removed}
+
+    async def clear_queue(self, *, keep_current: bool = True, actor: str = "用户") -> dict[str, Any]:
+        async with self._lock:
+            if keep_current and self.current_track:
+                self.queue = [self.current_track]
+                self.current_index = 0
+            else:
+                self.queue = []
+                self.current_index = -1
+                self.is_playing = False
+                self.position_sec = 0.0
+                self.duration_sec = 0.0
+                self.current_lyrics = {"song_id": "", "lines": [], "instrumental": False}
+            self.last_action_by = actor
+            self.last_action_note = f"{actor}整理了播放队列"
+            self.last_activity_at = time.time()
+            self._queue_version += 1
+            self._save_state()
+        await self.broadcast_state()
+        return {"ok": True}
+
+    async def set_playing(self, playing: bool, *, actor: str = "用户") -> dict[str, Any]:
+        async with self._lock:
+            if playing and not self.current_track:
+                # 队列为空时，自动拉取推荐歌开播
+                rec = await self._fetch_auto_recommend_batch(limit=8)
+                if not rec:
+                    return {"ok": False, "error": "播放列表为空，且暂时拉取不到推荐歌曲"}
+                self.queue = rec
+                self.current_index = 0
+                self.position_sec = 0.0
+                self.duration_sec = float(rec[0].get("duration_sec") or 0.0)
+                self._record_history(rec[0])
+                await self._prepare_current_track_assets()
+            else:
+                self.position_sec = self.estimated_position_sec()
+            self.is_playing = bool(playing)
+            self.position_updated_at = time.time()
+            self.last_activity_at = time.time()
+            self.last_action_by = actor
+            self.last_action_note = f"{actor}{'继续播放' if playing else '暂停了播放'}"
+            self._save_state()
+        await self.broadcast_state(event_type="control", extra={"command": "play" if playing else "pause", "actor": actor})
+        return {"ok": True, "is_playing": self.is_playing}
+
+    async def seek(self, position_sec: float, *, actor: str = "用户") -> dict[str, Any]:
+        async with self._lock:
+            dur = self.effective_duration_sec()
+            pos = max(0.0, float(position_sec))
+            if dur > 0:
+                pos = min(pos, dur)
+            self.position_sec = round(pos, 2)
+            self.position_updated_at = time.time()
+            self.last_activity_at = time.time()
+            self.last_action_by = actor
+            self.last_action_note = f"{actor}把进度调到了 {format_mmss(pos)}"
+        await self.broadcast_state(event_type="seek", extra={"position_sec": self.position_sec, "actor": actor})
+        return {"ok": True, "position_sec": self.position_sec}
+
+    async def set_modes(
+        self,
+        *,
+        play_mode: str | None = None,
+        auto_recommend: bool | None = None,
+        recommend_source: str | None = None,
+        quality: str | None = None,
+        actor: str = "用户",
+    ) -> dict[str, Any]:
+        quality_changed = False
+        async with self._lock:
+            if play_mode in ("sequence", "repeat_one", "shuffle"):
+                self.play_mode = play_mode
+            if auto_recommend is not None:
+                self.auto_recommend = bool(auto_recommend)
+            if recommend_source in ("auto", "fm", "daily"):
+                self.recommend_source = recommend_source
+            if quality is not None:
+                norm_q = normalize_quality_level(quality, default="")
+                if norm_q and norm_q != self.default_quality:
+                    self.default_quality = norm_q
+                    quality_changed = True
+                    # 保留当前播放位置，重新获取新音质流信息
+                    self.position_sec = self.estimated_position_sec()
+                    self.position_updated_at = time.time()
+                    if self.current_track:
+                        await self._prepare_current_track_assets()
+                    self.last_action_note = f"{actor}把音质切到了{QUALITY_LABELS.get(norm_q, norm_q)}"
+            self.last_activity_at = time.time()
+            self.last_action_by = actor
+            self._save_state()
+        await self.broadcast_state(
+            event_type="quality_change" if quality_changed else "state",
+            extra={"quality": self.default_quality, "actor": actor} if quality_changed else None,
+        )
+        return {
+            "ok": True,
+            "play_mode": self.play_mode,
+            "auto_recommend": self.auto_recommend,
+            "recommend_source": self.recommend_source,
+            "quality": self.default_quality,
+            "quality_label": QUALITY_LABELS.get(self.default_quality, self.default_quality),
+            "stream_meta": self.current_stream_meta,
+        }
+
+    async def sync_from_client(
+        self,
+        *,
+        position_sec: float | None = None,
+        duration_sec: float | None = None,
+        is_playing: bool | None = None,
+        song_id: str | None = None,
+    ) -> None:
+        """接收前端网页定时上报的真实播放进度。"""
+        async with self._lock:
+            cur = self.current_track
+            if song_id and cur and str(cur.get("id")) != str(song_id):
+                return
+            if position_sec is not None:
+                self.position_sec = max(0.0, round(float(position_sec), 2))
+                self.position_updated_at = time.time()
+            if duration_sec is not None and float(duration_sec) > 0:
+                self.duration_sec = round(float(duration_sec), 2)
+                if cur and not cur.get("duration_sec"):
+                    cur["duration_sec"] = self.duration_sec
+            if is_playing is not None:
+                self.is_playing = bool(is_playing)
+            self.last_activity_at = time.time()
+
+    # ================= 自动推荐续播 =================
+
+    async def _fetch_auto_recommend_batch(self, *, seed_song_id: str = "", limit: int = 8) -> list[dict[str, Any]]:
+        """像网易云客户端一样，根据当前歌曲相似推荐 + 私人漫游 + 每日推荐混合补入新歌。"""
+        existing_ids = {str(t.get("id")) for t in self.queue}
+        recent_ids = {str(h.get("id")) for h in self.history[:15]}
+        candidates: list[dict[str, Any]] = []
+
+        if self.recommend_source == "daily":
+            candidates.extend(await self.client.get_daily_recommend())
+        elif self.recommend_source == "fm":
+            candidates.extend(await self.client.get_personal_fm())
+            if len(candidates) < 4:
+                candidates.extend(await self.client.get_personal_fm())
+        else:
+            # auto：优先当前歌曲相似推荐 + 私人漫游 + 日推兜底
+            if seed_song_id:
+                try:
+                    candidates.extend(await self.client.get_similar_songs(seed_song_id))
+                except Exception:
+                    pass
+            try:
+                candidates.extend(await self.client.get_personal_fm())
+            except Exception:
+                pass
+            if len(candidates) < 4:
+                try:
+                    candidates.extend(await self.client.get_daily_recommend())
+                except Exception:
+                    pass
+
+        if not candidates:
+            try:
+                candidates.extend(await self.client.get_personalized_new_songs(limit=15))
+            except Exception:
+                pass
+
+        # 优先过滤掉队列里已有且最近播过的歌
+        fresh: list[dict[str, Any]] = []
+        fallback: list[dict[str, Any]] = []
+        seen_local: set[str] = set()
+        for item in candidates:
+            tid = str(item.get("id") or "")
+            if not tid or tid in seen_local:
+                continue
+            seen_local.add(tid)
+            if tid not in existing_ids and tid not in recent_ids:
+                fresh.append(item)
+            elif tid not in existing_ids:
+                fallback.append(item)
+
+        picked = fresh[:limit]
+        if len(picked) < limit:
+            picked.extend(fallback[: limit - len(picked)])
+        return picked
+
+    async def start_recommend_radio(
+        self,
+        mode: str = "fm",
+        *,
+        actor: str = "用户",
+        replace_queue: bool = True,
+    ) -> dict[str, Any]:
+        """一键开启每日推荐 / 私人漫游 / 相似电台播放。"""
+        tracks: list[dict[str, Any]] = []
+        label = "私人漫游"
+        if mode == "daily":
+            label = "每日推荐"
+            tracks = await self.client.get_daily_recommend()
+        elif mode == "simi" and self.current_track:
+            label = f"《{self.current_track.get('name')}》相似漫游"
+            tracks = await self.client.get_similar_songs(str(self.current_track.get("id")))
+            if not tracks:
+                tracks = await self.client.get_personal_fm()
+        else:
+            label = "私人漫游"
+            batch1 = await self.client.get_personal_fm()
+            batch2 = await self.client.get_personal_fm()
+            seen = set()
+            for t in batch1 + batch2:
+                tid = str(t.get("id") or "")
+                if tid and tid not in seen:
+                    seen.add(tid)
+                    tracks.append(t)
+
+        if not tracks:
+            tracks = await self.client.get_personalized_new_songs(limit=15)
+        if not tracks:
+            return {"ok": False, "error": "暂时没有拉取到推荐歌曲，请稍后重试"}
+
+        async with self._lock:
+            self.auto_recommend = True
+            if mode in ("fm", "daily"):
+                self.recommend_source = mode
+            else:
+                self.recommend_source = "auto"
+
+        return await self.play_track(
+            tracks[0],
+            actor=actor,
+            note=f"{actor}开启了{label}",
+            replace_queue=replace_queue,
+            extra_tracks=tracks[1:],
+        )
+
+    async def next_track(self, *, actor: str = "用户", ended_naturally: bool = False) -> dict[str, Any]:
+        appended_rec = 0
+        async with self._lock:
+            if not self.queue:
+                if self.auto_recommend:
+                    rec = await self._fetch_auto_recommend_batch(limit=8)
+                    if rec:
+                        self.queue = rec
+                        self.current_index = 0
+                        self._queue_version += 1
+                        appended_rec = len(rec)
+                if not self.queue:
+                    return {"ok": False, "error": "播放列表为空"}
+            elif ended_naturally and self.play_mode == "repeat_one":
+                # 单曲循环自然播完
+                pass
+            elif self.play_mode == "shuffle" and len(self.queue) > 1:
+                choices = [i for i in range(len(self.queue)) if i != self.current_index]
+                self.current_index = random.choice(choices)
+            else:
+                next_idx = self.current_index + 1
+                if next_idx >= len(self.queue):
+                    if self.auto_recommend:
+                        seed_id = str((self.current_track or {}).get("id") or "")
+                        rec = await self._fetch_auto_recommend_batch(seed_song_id=seed_id, limit=6)
+                        if rec:
+                            self.queue.extend(rec)
+                            self.queue = self.queue[-self.MAX_QUEUE_SIZE :]
+                            self._queue_version += 1
+                            appended_rec = len(rec)
+                            self.current_index = len(self.queue) - len(rec)
+                        else:
+                            self.current_index = 0
+                    else:
+                        self.current_index = 0
+                else:
+                    self.current_index = next_idx
+
+            if self._is_stub_track(self.queue[self.current_index]):
+                await self._hydrate_queue_indices([self.current_index])
+            track = self.queue[self.current_index]
+            self.is_playing = True
+            self.position_sec = 0.0
+            self.duration_sec = float(track.get("duration_sec") or 0.0)
+            self.position_updated_at = time.time()
+            self.last_activity_at = time.time()
+            self.last_action_by = actor
+            if appended_rec > 0:
+                self.last_action_note = f"已自动续播推荐歌曲《{track.get('name')}》"
+            else:
+                self.last_action_note = f"{actor}切到了下一首《{track.get('name')}》"
+            self._record_history(track)
+            await self._prepare_current_track_assets()
+            self._save_state()
+
+        await self.broadcast_state(
+            event_type="track_change",
+            extra={"command": "next", "actor": actor, "appended_recommend": appended_rec},
+        )
+        return {"ok": True, "appended_recommend": appended_rec, "state": self.build_snapshot(include_lyrics=False)}
+
+    async def prev_track(self, *, actor: str = "用户") -> dict[str, Any]:
+        async with self._lock:
+            if not self.queue:
+                return {"ok": False, "error": "播放列表为空"}
+            if self.current_index > 0:
+                self.current_index -= 1
+            else:
+                self.current_index = len(self.queue) - 1
+            if self._is_stub_track(self.queue[self.current_index]):
+                await self._hydrate_queue_indices([self.current_index])
+            track = self.queue[self.current_index]
+            self.is_playing = True
+            self.position_sec = 0.0
+            self.duration_sec = float(track.get("duration_sec") or 0.0)
+            self.position_updated_at = time.time()
+            self.last_activity_at = time.time()
+            self.last_action_by = actor
+            self.last_action_note = f"{actor}切回了上一首《{track.get('name')}》"
+            self._record_history(track)
+            await self._prepare_current_track_assets()
+            self._save_state()
+
+        await self.broadcast_state(event_type="track_change", extra={"command": "prev", "actor": actor})
+        return {"ok": True, "state": self.build_snapshot(include_lyrics=False)}
+
+    # ================= 生成注入到 LLM 的实时上下文 =================
+
+    def build_llm_context_block(self, *, inject_when_paused: bool = True) -> str:
+        track = self.current_track
+        if not track:
+            return ""
+        now = time.time()
+        # 超过 45 分钟无任何活动且未在播放时不打扰上下文
+        if not self.is_playing:
+            if not inject_when_paused:
+                return ""
+            if self.last_activity_at and (now - self.last_activity_at) > 2700:
+                return ""
+
+        pos = self.estimated_position_sec()
+        dur = self.effective_duration_sec()
+        status_label = "正在播放" if self.is_playing else "已暂停"
+        lyric_win = self.get_lyric_window(pos, radius=2)
+
+        lines: list[str] = [
+            "<music_together_live_status>",
+            f"当前一起听歌状态：{status_label}（网页在线端：{len(self._ws_clients)}）",
+            f"当前曲目：《{track.get('name')}》 - {track.get('artist')}"
+            + (f"（专辑：{track.get('album')}）" if track.get("album") else ""),
+            f"当前播放进度：{format_mmss(pos)} / {format_mmss(dur)}（曲目ID：{track.get('id')}）",
+            f"播放设置：自动推荐续播{'已开启' if self.auto_recommend else '已关闭'} ｜ 模式：{self.play_mode} ｜ 队列共 {len(self.queue)} 首",
+        ]
+        if self.last_action_note:
+            lines.append(f"最近操作：{self.last_action_note}")
+
+        next_tracks = [
+            t
+            for t in self.queue[self.current_index + 1 : self.current_index + 4]
+            if not self._is_stub_track(t)
+        ]
+        if next_tracks:
+            upcoming = "、".join(f"《{t.get('name')}》({t.get('artist')})" for t in next_tracks)
+            lines.append(f"接下来待播：{upcoming}")
+
+        if lyric_win.get("instrumental"):
+            lines.append("当前歌词：纯音乐 / 暂无时间轴歌词")
+        elif lyric_win.get("nearby"):
+            lines.append("当前附近实时歌词：")
+            for row in lyric_win["nearby"]:
+                marker = "▶ " if row["is_current"] else "  "
+                text = row["text"]
+                if row.get("ttext"):
+                    text += f" / {row['ttext']}"
+                lines.append(f"{marker}[{row['time']}] {text}")
+
+        lines.append(
+            "提示：你可以自然聊聊正在听的歌与当前唱到的歌词；如需查完整歌词/歌单/搜歌/点歌/切歌/暂停或开启推荐漫游，请直接调用 music_together_* 工具。"
+        )
+        lines.append("</music_together_live_status>")
+        return "\n".join(lines)

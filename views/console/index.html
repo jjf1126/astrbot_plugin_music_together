@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>一起听歌设置台</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 18px;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: #0f1420;
+      color: #eef2ff;
+    }
+    .wrap { max-width: 820px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+    .card {
+      background: #171e2f;
+      border: 1px solid rgba(255,255,255,0.09);
+      border-radius: 16px;
+      padding: 16px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .title { font-size: 18px; font-weight: 700; }
+    .sub { font-size: 12.5px; color: #9aa7c7; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; }
+    .stat { background: rgba(255,255,255,0.04); border-radius: 12px; padding: 11px 13px; }
+    .stat-k { font-size: 11.5px; color: #9aa7c7; }
+    .stat-v { font-size: 14.5px; font-weight: 600; margin-top: 4px; word-break: break-all; }
+    .field { display: flex; flex-direction: column; gap: 5px; }
+    label { font-size: 12.5px; color: #c9d4f0; }
+    input[type="text"], input[type="number"], input[type="password"], select {
+      height: 36px;
+      padding: 0 11px;
+      border-radius: 10px;
+      border: 1px solid rgba(255,255,255,0.14);
+      background: #0d121d;
+      color: #fff;
+      font-size: 13px;
+    }
+    .switch-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      padding: 8px 0;
+      border-bottom: 1px solid rgba(255,255,255,0.06);
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 8px 14px;
+      border-radius: 10px;
+      border: none;
+      background: linear-gradient(135deg, #ff5d73, #8b7dff);
+      color: #fff;
+      font-size: 13px;
+      font-weight: 600;
+      text-decoration: none;
+      cursor: pointer;
+    }
+    .btn.secondary { background: rgba(255,255,255,0.1); }
+    .status { font-size: 12.5px; color: #9ef0db; min-height: 20px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <div class="head">
+        <div>
+          <div class="title">♪ 一起听歌 · 网易云同步工作台</div>
+          <div class="sub">实时歌词滚动 · 搜歌选歌 · 日推/私人漫游自动续播 · 对话上下文实时感知</div>
+        </div>
+        <div style="display:flex;gap:8px;">
+          <a id="openPlayer" class="btn" href="#" target="_blank" rel="noopener">打开一起听歌网页 ↗</a>
+          <button id="btnReload" class="btn secondary" type="button">刷新状态</button>
+        </div>
+      </div>
+      <div class="grid">
+        <div class="stat"><div class="stat-k">网页端口</div><div id="stPort" class="stat-v">-</div></div>
+        <div class="stat"><div class="stat-k">网易云账号</div><div id="stLogin" class="stat-v">-</div></div>
+        <div class="stat"><div class="stat-k">当前播放</div><div id="stTrack" class="stat-v">-</div></div>
+        <div class="stat"><div class="stat-k">网页在线端 / 队列</div><div id="stClients" class="stat-v">-</div></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="title" style="font-size:15px;">服务与同步设置</div>
+      <div class="grid">
+        <div class="field"><label for="cfgPort">独立网页端口</label><input id="cfgPort" type="number" min="1" max="65535" /></div>
+        <div class="field"><label for="cfgPublic">外部访问 URL（可选）</label><input id="cfgPublic" type="text" placeholder="留空自动按当前域名+端口拼接" /></div>
+        <div class="field">
+          <label for="cfgQuality">默认首选音质（不可用时自动降级取最高）</label>
+          <select id="cfgQuality">
+            <option value="jymaster">超清母带 (jymaster)</option>
+            <option value="hires">Hi-Res (hires)</option>
+            <option value="lossless">SQ 无损 (lossless · 默认)</option>
+            <option value="exhigh">极高 (exhigh)</option>
+            <option value="higher">较高 (higher)</option>
+            <option value="standard">标准 (standard)</option>
+          </select>
+        </div>
+      </div>
+      <div class="switch-row">
+        <div><div>对话上下文实时注入当前歌曲与歌词</div><div class="sub">开启后无需额外提问，聊天时直接知道当前在放什么歌、唱到哪一句</div></div>
+        <input id="cfgInject" type="checkbox" />
+      </div>
+      <div class="switch-row">
+        <div><div>仅在私聊中注入一起听歌状态</div><div class="sub">避免在群聊中带入私人的听歌进度</div></div>
+        <input id="cfgPrivateOnly" type="checkbox" />
+      </div>
+      <div class="switch-row">
+        <div><div>默认开启队列末尾自动推荐续播</div><div class="sub">播完后自动根据相似歌曲与私人漫游接上新歌</div></div>
+        <input id="cfgAutoRec" type="checkbox" />
+      </div>
+      <div class="switch-row">
+        <div><div>网页外层 Basic Auth 访问锁</div><div class="sub">公网暴露端口时建议开启</div></div>
+        <input id="cfgAuth" type="checkbox" />
+      </div>
+      <div class="grid">
+        <div class="field"><label for="cfgUser">访问用户名</label><input id="cfgUser" type="text" /></div>
+        <div class="field"><label for="cfgPwd">访问密码（留空不修改，填 CLEAR 清空）</label><input id="cfgPwd" type="password" /></div>
+      </div>
+      <div style="display:flex;align-items:center;gap:12px;">
+        <button id="btnSave" class="btn" type="button">保存设置</button>
+        <span id="msg" class="status"></span>
+      </div>
+    </div>
+  </div>
+  <script src="./app.js"></script>
+</body>
+</html>

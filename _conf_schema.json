@@ -1,0 +1,85 @@
+{
+  "web_port": {
+    "description": "一起听歌独立网页监听端口",
+    "type": "int",
+    "hint": "默认 7230，可在 1-65535 之间自定义。修改后保存或重载插件生效。",
+    "default": 7230,
+    "obvious_hint": true
+  },
+  "web_host": {
+    "description": "Web 服务绑定地址",
+    "type": "string",
+    "hint": "默认 0.0.0.0 允许手机/局域网或公网访问；如仅本机访问可改为 127.0.0.1。",
+    "default": "0.0.0.0"
+  },
+  "public_base_url": {
+    "description": "可选：外部访问基础 URL",
+    "type": "string",
+    "hint": "例如 http://服务器IP:7230 或 https://music.example.com；留空自动按端口拼接。",
+    "default": ""
+  },
+  "auth_enabled": {
+    "description": "启用网页外层访问密码锁 (HTTP Basic Auth)",
+    "type": "bool",
+    "hint": "公网暴露端口时建议开启，开启后访问听歌网页需要输入下方用户名密码。",
+    "default": false,
+    "obvious_hint": true
+  },
+  "auth_username": {
+    "description": "网页访问用户名",
+    "type": "string",
+    "hint": "启用外层访问密码锁时生效，请自行设置用户名和密码。",
+    "default": ""
+  },
+  "auth_password": {
+    "description": "网页访问密码",
+    "type": "string",
+    "hint": "启用外层访问密码锁时生效。",
+    "default": ""
+  },
+  "auto_inject_context": {
+    "description": "实时将正在播放的歌曲、进度与当前歌词注入对话上下文",
+    "type": "bool",
+    "hint": "开启后，在网页听歌时无需手动提及，对话里会自动感知当前歌曲、进度和正在唱的歌词。",
+    "default": true,
+    "obvious_hint": true
+  },
+  "inject_when_paused": {
+    "description": "暂停播放时仍在上下文保留最近播放状态",
+    "type": "bool",
+    "hint": "关闭则仅在正在播放（或最近 5 分钟内活动）时注入。",
+    "default": true
+  },
+  "private_chat_only_inject": {
+    "description": "仅在私聊中注入一起听歌状态",
+    "type": "bool",
+    "hint": "默认开启，避免在群聊里泄露私人听歌记录。",
+    "default": true
+  },
+  "default_quality": {
+    "description": "默认首选音质级别（无权限或曲目不支持时自动降级取最高可用音质）",
+    "type": "string",
+    "hint": "jymaster(超清母带) / hires(Hi-Res) / lossless(SQ 无损，默认) / exhigh(极高) / higher(较高) / standard(标准)；普通账号或无无损音源会自动回退到最高可用音质。",
+    "default": "lossless",
+    "options": ["jymaster", "hires", "lossless", "exhigh", "higher", "standard"]
+  },
+  "auto_recommend_enabled": {
+    "description": "队列播完时默认开启自动推荐续播",
+    "type": "bool",
+    "hint": "开启后像客户端一样，队列末尾会自动根据当前歌曲或私人漫游补入相似推荐歌曲。",
+    "default": true,
+    "obvious_hint": true
+  },
+  "import_cookie_from_link_parser": {
+    "description": "首次启动时若未登录，自动复用链接解析插件已保存的网易云 Cookie",
+    "type": "bool",
+    "hint": "开启后可省去首次扫码步骤；仍可在网页里随时重新扫码或切换账号。",
+    "default": true
+  },
+  "use_plugin_data_dir": {
+    "description": "将登录 Cookie、队列与偏好保存在 plugin_data 目录",
+    "type": "bool",
+    "hint": "开启后数据存于 data/plugin_data/astrbot_plugin_music_together，更新插件不丢登录态。",
+    "default": true
+  }
+}
