@@ -41,7 +41,6 @@ try:
     from fastapi.responses import (
         HTMLResponse,
         JSONResponse,
-        Response,
         StreamingResponse,
     )
 except ImportError as exc:
@@ -51,9 +50,11 @@ from .music_service import (
     PLATFORM_LABELS,
     MusicRoomService,
     format_mmss,
+    get_quality_label,
     normalize_platform,
+    normalize_platform_quality,
 )
-from .netease_client import QUALITY_LABELS, normalize_quality_level
+from .web_auth_guard import WebAuthGuard
 
 PLUGIN_NAME = "astrbot_plugin_music_together"
 
@@ -80,7 +81,7 @@ def _const_eq(a: str, b: str) -> bool:
     PLUGIN_NAME,
     "jjf1126",
     "网易云/QQ音乐双平台一起听歌独立网页与同步工具：自由切换并记住上次平台、实时歌词滚动、搜歌选歌、每日推荐/私人漫游自动续播与 AI 实时感知切歌",
-    "1.1.0",
+    "1.2.0",
     "https://github.com/jjf1126/astrbot_plugin_music_together",
 )
 class MusicTogetherPlugin(Star):
@@ -99,27 +100,33 @@ class MusicTogetherPlugin(Star):
         self.web_host = str(self.config.get("web_host", "0.0.0.0") or "0.0.0.0").strip()
         self.public_base_url = str(self.config.get("public_base_url", "") or "").strip().rstrip("/")
 
+        default_plat = normalize_platform(self.config.get("default_platform", "netease"), default="netease")
         self.room = MusicRoomService(
             data_dir=self.data_dir,
-            default_quality=normalize_quality_level(self.config.get("default_quality", "lossless"), default="lossless"),
+            default_quality=normalize_platform_quality(
+                default_plat, self.config.get("default_quality", "lossless"), default="lossless"
+            ),
             auto_recommend_enabled=bool(self.config.get("auto_recommend_enabled", True)),
             import_cookie_from_link_parser=bool(self.config.get("import_cookie_from_link_parser", True)),
-            default_platform=normalize_platform(self.config.get("default_platform", "netease"), default="netease"),
+            default_platform=default_plat,
         )
 
         self.app = self._create_fastapi_app()
         self.server: uvicorn.Server | None = None
         self._server_task: asyncio.Task | None = None
         self._init_task: asyncio.Task | None = None
+        self._cookie_sync_task: asyncio.Task | None = None
         self._register_web_apis()
 
         try:
             loop = asyncio.get_running_loop()
             self._server_task = loop.create_task(self._start_server())
             self._init_task = loop.create_task(self._startup_refresh())
+            self._cookie_sync_task = loop.create_task(self._cookie_sync_loop())
         except RuntimeError:
             self._server_task = None
             self._init_task = None
+            self._cookie_sync_task = None
 
         logger.info(
             f"[MusicTogether] 一起听歌插件初始化完成 | 端口: {self.web_port} | 默认平台: {self.room.platform_label} | 数据目录: {self.data_dir}"
@@ -188,8 +195,11 @@ class MusicTogetherPlugin(Star):
             "inject_when_paused": bool(self.config.get("inject_when_paused", True)),
             "private_chat_only_inject": bool(self.config.get("private_chat_only_inject", True)),
             "default_platform": self.room.platform,
-            "default_quality": normalize_quality_level(self.room.default_quality, default="lossless"),
+            "default_quality": normalize_platform_quality(
+                self.room.platform, self.room.default_quality, default="lossless"
+            ),
             "auto_recommend_enabled": bool(self.config.get("auto_recommend_enabled", True)),
+            "import_cookie_from_link_parser": bool(self.config.get("import_cookie_from_link_parser", True)),
             "room": self.room.build_snapshot(include_lyrics=False),
         }
 
@@ -215,17 +225,20 @@ class MusicTogetherPlugin(Star):
     def _create_fastapi_app(self) -> FastAPI:
         app = FastAPI(title="AstrBot Music Together (NetEase / QQ Music)")
 
-        @app.middleware("http")
-        async def auth_middleware(request: Request, call_next):
-            if request.url.path == "/health":
-                return await call_next(request)
-            if not self._check_basic_auth(request):
-                return Response(
-                    content="Authentication required",
-                    status_code=401,
-                    headers={"WWW-Authenticate": 'Basic realm="Music Together"'},
-                )
-            return await call_next(request)
+        self.auth_guard = WebAuthGuard(
+            realm="Music Together",
+            title="一起听歌 · 双平台播放器",
+            subtitle="验证后将长期记住当前设备，下次打开直接进入听歌房间。",
+            cookie_name="mt_web_auth",
+            accent="#ff5d73",
+            get_credentials=lambda: (
+                bool(self.config.get("auth_enabled", False)),
+                str(self.config.get("auth_username", "") or ""),
+                str(self.config.get("auth_password", "") or ""),
+            ),
+            exempt_paths=("/health",),
+        )
+        self.auth_guard.attach(app)
 
         @app.get("/health")
         async def health():
@@ -418,7 +431,7 @@ class MusicTogetherPlugin(Star):
                 actor="网页端",
             )
             if body.get("quality"):
-                q = normalize_quality_level(body.get("quality"), default="")
+                q = normalize_platform_quality(self.room.platform, body.get("quality"), default="")
                 if q:
                     self._persist_updates({"default_quality": q})
             return res
@@ -456,7 +469,7 @@ class MusicTogetherPlugin(Star):
             plat = normalize_platform(platform, default=self.room.platform) if platform else self.room.platform
             res = await self.room.get_client(plat).qr_check(key)
             if res.get("logged_in"):
-                await self.room.refresh_account(platform=plat)
+                await self.room.refresh_account(platform=plat, source="qr")
             res["platform"] = plat
             return res
 
@@ -464,7 +477,27 @@ class MusicTogetherPlugin(Star):
         async def api_auth_cookie(request: Request):
             body = await request.json()
             plat = normalize_platform((body or {}).get("platform"), default=self.room.platform)
-            return await self.room.set_cookie_and_verify(str(body.get("cookie") or ""), platform=plat)
+            return await self.room.set_cookie_and_verify(str(body.get("cookie") or ""), platform=plat, source="manual")
+
+        @app.post("/api/auth/sync-link-parser")
+        async def api_auth_sync_link_parser(request: Request):
+            body = await request.json() if request.headers.get("content-length") not in (None, "0") else {}
+            plat = normalize_platform((body or {}).get("platform"), default=self.room.platform)
+            sync_res = self.room.sync_cookies_from_link_parser(platform=plat, force=True)
+            if not sync_res.get("available"):
+                return {"ok": False, "error": "未检测到链接解析插件配置文件"}
+            acc = await self.room.refresh_account(platform=plat)
+            if plat == self.room.platform and self.room.current_track:
+                async with self.room._lock:
+                    await self.room._prepare_current_track_assets()
+                await self.room.broadcast_state(event_type="state")
+            return {
+                "ok": True,
+                "platform": plat,
+                "synced": sync_res.get("synced") or [],
+                "logged_in": acc.get("logged_in", False),
+                "profile": acc.get("profile"),
+            }
 
         @app.post("/api/auth/logout")
         async def api_auth_logout(request: Request):
@@ -477,8 +510,10 @@ class MusicTogetherPlugin(Star):
         @app.get("/api/stream/{song_id}")
         async def api_stream(song_id: str, request: Request, quality: str = "", platform: str = ""):
             plat = normalize_platform(platform, default=self.room.platform) if platform else self.room.platform
+            self.room.sync_cookies_from_link_parser(platform=plat)
             client = self.room.get_client(plat)
-            req_level = normalize_quality_level(quality, default=self.room.default_quality) if quality else self.room.default_quality
+            plat_default_q = self.room.platform_qualities.get(plat, self.room.default_quality)
+            req_level = normalize_platform_quality(plat, quality, default=plat_default_q) if quality else plat_default_q
             info = await client.get_song_url(song_id, level=req_level, auto_downgrade=True)
             audio_url = str(info.get("url") or "")
             if not audio_url:
@@ -541,6 +576,9 @@ class MusicTogetherPlugin(Star):
 
         @app.websocket("/ws")
         async def ws_endpoint(ws: WebSocket):
+            if not self.auth_guard.check_websocket(ws):
+                await ws.close(code=1008, reason="Authentication required")
+                return
             await ws.accept()
             self.room.register_ws(ws)
             try:
@@ -799,15 +837,17 @@ class MusicTogetherPlugin(Star):
             res = await self.room.seek(sec, actor="AI助手")
             return f"已将进度调整到 {format_mmss(res.get('position_sec', sec))}。"
         if act == "quality":
-            q = normalize_quality_level(val, default="")
+            q = normalize_platform_quality(self.room.platform, val, default="")
             if not q:
-                return "quality 支持：jymaster（超清母带）、hires（Hi-Res）、lossless（SQ无损）、exhigh（极高）、higher（较高）、standard（标准）。"
+                if self.room.platform == "qq":
+                    return "QQ音乐音质支持：master（臻品母带）、atmos_2（臻品全景声）、hires（Hi-Res）、lossless（SQ无损）、exhigh（HQ高品质）、higher（标准音质）、standard（流畅音质）。"
+                return "网易云音质支持：jymaster（超清母带）、sky（沉浸环绕声）、jyeffect（高清环绕声）、hires（Hi-Res）、lossless（SQ无损）、exhigh（极高）、higher（较高）、standard（标准）。"
             res = await self.room.set_modes(quality=q, actor="AI助手")
             self._persist_updates({"default_quality": q})
             meta = res.get("stream_meta") or {}
-            actual = meta.get("level_label") or QUALITY_LABELS.get(str(meta.get("level") or ""), "")
+            actual = meta.get("level_label") or get_quality_label(self.room.platform, str(meta.get("level") or ""))
             extra = f"（当前曲目实际回退到：{actual}）" if meta.get("downgraded") and actual else ""
-            return f"首选音质已切换为 {QUALITY_LABELS.get(q, q)}{extra}。"
+            return f"首选音质已切换为 {get_quality_label(self.room.platform, q)}{extra}。"
         if act == "play_mode":
             if val not in ("sequence", "repeat_one", "shuffle"):
                 return "play_mode 仅支持 sequence（顺序）、repeat_one（单曲循环）、shuffle（随机）。"
@@ -938,15 +978,26 @@ class MusicTogetherPlugin(Star):
                     if plat != self.room.platform:
                         await self.room.switch_platform(plat, actor="控制台")
             if "default_quality" in payload:
-                q = normalize_quality_level(payload.get("default_quality"), default="")
+                q = normalize_platform_quality(self.room.platform, payload.get("default_quality"), default="")
                 if q:
                     updates["default_quality"] = q
                     await self.room.set_modes(quality=q, actor="控制台")
-            for bk in ("auto_inject_context", "inject_when_paused", "private_chat_only_inject", "auto_recommend_enabled", "auth_enabled"):
+            for bk in (
+                "auto_inject_context",
+                "inject_when_paused",
+                "private_chat_only_inject",
+                "auto_recommend_enabled",
+                "import_cookie_from_link_parser",
+                "auth_enabled",
+            ):
                 if bk in payload:
                     updates[bk] = bool(payload[bk])
             if "auto_recommend_enabled" in updates:
                 self.room.auto_recommend = updates["auto_recommend_enabled"]
+            if "import_cookie_from_link_parser" in updates:
+                self.room.import_cookie_from_link_parser = updates["import_cookie_from_link_parser"]
+                if self.room.import_cookie_from_link_parser:
+                    self.room.sync_cookies_from_link_parser()
             if "auth_username" in payload:
                 updates["auth_username"] = str(payload.get("auth_username") or "").strip()
             if "auth_password" in payload:
@@ -971,6 +1022,31 @@ class MusicTogetherPlugin(Star):
             self._server_task = asyncio.create_task(self._start_server())
         if self._init_task is None or self._init_task.done():
             self._init_task = asyncio.create_task(self._startup_refresh())
+        if self._cookie_sync_task is None or self._cookie_sync_task.done():
+            self._cookie_sync_task = asyncio.create_task(self._cookie_sync_loop())
+
+    async def _cookie_sync_loop(self):
+        """后台定期轮询链接解析插件配置变化，自动同步刷新后的保活 Cookie。"""
+        while True:
+            try:
+                await asyncio.sleep(60.0)
+                if not self.room.import_cookie_from_link_parser:
+                    continue
+                res = self.room.sync_cookies_from_link_parser()
+                synced = res.get("synced") or []
+                for plat in synced:
+                    try:
+                        await self.room.refresh_account(platform=plat)
+                        if plat == self.room.platform and self.room.current_track:
+                            async with self.room._lock:
+                                await self.room._prepare_current_track_assets()
+                            await self.room.broadcast_state(event_type="state")
+                    except Exception as exc:
+                        logger.debug(f"[MusicTogether] 自动同步后刷新 {plat} 账号态失败: {exc}")
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                logger.debug(f"[MusicTogether] 链接解析 Cookie 同步轮询异常: {exc}")
 
     async def _startup_refresh(self):
         await asyncio.sleep(1.0)
@@ -1023,6 +1099,8 @@ class MusicTogetherPlugin(Star):
 
     async def terminate(self):
         global _ACTIVE_SERVER, _ACTIVE_SERVER_TASK
+        if self._cookie_sync_task and not self._cookie_sync_task.done():
+            self._cookie_sync_task.cancel()
         if self._init_task and not self._init_task.done():
             self._init_task.cancel()
         if self.server is not None:

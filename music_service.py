@@ -15,13 +15,101 @@ from .netease_client import (
     NeteaseClient,
     normalize_quality_level,
 )
-from .qq_client import QQMusicClient
+from .qq_client import (
+    QQ_QUALITY_LABELS,
+    QQ_QUALITY_OPTIONS,
+    QQMusicClient,
+    normalize_qq_quality,
+)
 
 SUPPORTED_PLATFORMS: tuple[str, ...] = ("netease", "qq")
 PLATFORM_LABELS: dict[str, str] = {
     "netease": "网易云音乐",
     "qq": "QQ音乐",
 }
+
+NETEASE_QUALITY_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("jymaster", "超清母带"),
+    ("sky", "沉浸环绕声"),
+    ("jyeffect", "高清环绕声"),
+    ("hires", "Hi-Res"),
+    ("lossless", "SQ 无损"),
+    ("exhigh", "极高音质"),
+    ("higher", "较高音质"),
+    ("standard", "标准音质"),
+)
+
+PLATFORM_QUALITY_OPTIONS: dict[str, tuple[tuple[str, str], ...]] = {
+    "netease": NETEASE_QUALITY_OPTIONS,
+    "qq": QQ_QUALITY_OPTIONS,
+}
+
+
+def normalize_platform_quality(
+    platform: str,
+    level: str | None,
+    default: str = "lossless",
+) -> str:
+    plat = normalize_platform(platform, default="netease")
+    if plat == "qq":
+        return normalize_qq_quality(level, default=default)
+    val = str(level or "").strip().lower()
+    alias = {
+        "master": "jymaster",
+        "atmos_2": "sky",
+        "atmos_51": "jyeffect",
+        "hq": "exhigh",
+        "sq": "lossless",
+    }
+    mapped = alias.get(val, val)
+    return normalize_quality_level(mapped, default=default)
+
+
+def get_quality_label(platform: str, level: str | None) -> str:
+    plat = normalize_platform(platform, default="netease")
+    lv = str(level or "").strip().lower()
+    if plat == "qq":
+        return QQ_QUALITY_LABELS.get(lv, QUALITY_LABELS.get(lv, lv))
+    return QUALITY_LABELS.get(lv, QQ_QUALITY_LABELS.get(lv, lv))
+
+
+def _extract_cookie_fingerprint(platform: str, raw_cookie: str) -> str:
+    """提取决定登录态有效性的关键字段指纹，用于判断链接解析插件是否刷新了更新的 Cookie。"""
+    text = str(raw_cookie or "").strip()
+    if not text:
+        return ""
+    pairs: dict[str, str] = {}
+    for seg in text.split(";"):
+        if "=" not in seg:
+            continue
+        k, v = seg.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if k:
+            pairs[k] = v
+    if platform == "qq":
+        keys = (
+            "uin",
+            "qm_keyst",
+            "qqmusic_key",
+            "psrf_qqaccess_token",
+            "psrf_musickey_createtime",
+            "psrf_access_token_expiresAt",
+        )
+    else:
+        keys = ("MUSIC_U", "__csrf")
+    return "|".join(f"{k}={pairs.get(k, '')}" for k in keys)
+
+
+def _has_valid_platform_cookie(platform: str, raw_cookie: str) -> bool:
+    text = str(raw_cookie or "").strip()
+    if not text:
+        return False
+    if platform == "qq":
+        return ("qm_keyst=" in text or "qqmusic_key=" in text) and (
+            "uin=" in text or "euin=" in text or "wxopenid=" in text
+        )
+    return "MUSIC_U=" in text
 
 
 def normalize_platform(raw: str | None, default: str = "netease") -> str:
@@ -63,7 +151,21 @@ class MusicRoomService:
         self.auth_file = self.auth_files["netease"]
         self.state_file = self.data_dir / "room_state.json"
 
-        self.default_quality = normalize_quality_level(default_quality, default="lossless")
+        self.import_cookie_from_link_parser: bool = bool(import_cookie_from_link_parser)
+        self._link_parser_cfg_path: Path = (
+            self.data_dir.parent.parent / "config" / "astrbot_plugin_link_context_parser_config.json"
+        )
+        self._last_synced_link_mtime: float = 0.0
+        self._last_synced_link_fp: dict[str, str] = {"netease": "", "qq": ""}
+        self._auth_updated_at: dict[str, float] = {"netease": 0.0, "qq": 0.0}
+        self._auth_source: dict[str, str] = {"netease": "local", "qq": "local"}
+
+        self.platform: str = normalize_platform(default_platform, default="netease")
+        self.platform_qualities: dict[str, str] = {
+            "netease": normalize_platform_quality("netease", default_quality, default="lossless"),
+            "qq": normalize_platform_quality("qq", default_quality, default="lossless"),
+        }
+        self.default_quality = self.platform_qualities[self.platform]
         self.clients: dict[str, Any] = {
             "netease": NeteaseClient(),
             "qq": QQMusicClient(),
@@ -76,7 +178,6 @@ class MusicRoomService:
             "netease": False,
             "qq": False,
         }
-        self.platform: str = normalize_platform(default_platform, default="netease")
 
         # 按平台独立维护的队列与历史状态（切换平台时自动保存与恢复）
         self._platform_states: dict[str, dict[str, Any]] = {
@@ -152,52 +253,188 @@ class MusicRoomService:
             except Exception:
                 pass
 
-    # ================= 持久化 =================
+    # ================= 持久化与链接解析插件 Cookie 同步 =================
+
+    def _read_link_parser_cookies(self) -> tuple[float, dict[str, str]]:
+        """检测并读取链接解析插件配置文件中保存的网易云/QQ音乐保活 Cookie。"""
+        if not self.import_cookie_from_link_parser:
+            return 0.0, {}
+        candidate = self._link_parser_cfg_path
+        if not candidate.exists():
+            return 0.0, {}
+        try:
+            mtime = float(candidate.stat().st_mtime)
+            cfg = json.loads(candidate.read_text(encoding="utf-8-sig"))
+            raw_cookies = cfg.get("cookies") or {}
+            out: dict[str, str] = {}
+            for plat, cfg_key in (("netease", "netease_music_cookies"), ("qq", "qq_music_cookies")):
+                val = str(raw_cookies.get(cfg_key) or "").strip()
+                if _has_valid_platform_cookie(plat, val):
+                    out[plat] = val
+            return mtime, out
+        except Exception as exc:
+            logger.debug(f"[MusicTogether] 读取链接解析插件配置失败: {exc}")
+            return 0.0, {}
 
     def _load_all_auth(self, *, import_from_link_parser: bool = True) -> None:
-        link_cfg_cookies: dict[str, Any] = {}
-        if import_from_link_parser:
-            candidate = self.data_dir.parent.parent / "config" / "astrbot_plugin_link_context_parser_config.json"
-            if candidate.exists():
-                try:
-                    cfg = json.loads(candidate.read_text(encoding="utf-8-sig"))
-                    link_cfg_cookies = cfg.get("cookies") or {}
-                except Exception as exc:
-                    logger.debug(f"[MusicTogether] 读取链接解析插件配置失败: {exc}")
+        self.import_cookie_from_link_parser = bool(import_from_link_parser)
+        link_mtime, link_cookies = self._read_link_parser_cookies() if self.import_cookie_from_link_parser else (0.0, {})
+        self._last_synced_link_mtime = link_mtime
 
-        for plat, cfg_key, hint_token in (
-            ("netease", "netease_music_cookies", "MUSIC_U="),
-            ("qq", "qq_music_cookies", "qm_keyst="),
-        ):
+        for plat in SUPPORTED_PLATFORMS:
             cookie = ""
+            local_updated_at = 0.0
+            local_source = "local"
             af = self.auth_files[plat]
             if af.exists():
                 try:
                     data = json.loads(af.read_text(encoding="utf-8"))
                     cookie = str(data.get("cookie") or "").strip()
+                    local_updated_at = float(data.get("updated_at") or 0.0)
+                    local_source = str(data.get("source") or "local").strip() or "local"
                     prof = data.get("profile")
                     if isinstance(prof, dict):
                         self.profiles[plat] = prof
                 except Exception as exc:
                     logger.warning(f"[MusicTogether] 读取 {plat} 登录态失败: {exc}")
 
-            if not cookie and import_from_link_parser:
-                imported = str(link_cfg_cookies.get(cfg_key) or "").strip()
-                if imported and (hint_token in imported or (plat == "qq" and "qqmusic_key=" in imported)):
-                    cookie = imported
-                    logger.info(f"[MusicTogether] 已自动复用链接解析插件的 {PLATFORM_LABELS[plat]} Cookie")
+            link_cookie = link_cookies.get(plat, "")
+            link_fp = _extract_cookie_fingerprint(plat, link_cookie)
+            local_fp = _extract_cookie_fingerprint(plat, cookie)
+            self._last_synced_link_fp[plat] = link_fp
+
+            should_use_link = False
+            if self.import_cookie_from_link_parser and link_cookie:
+                if not cookie:
+                    should_use_link = True
+                elif link_fp and link_fp != local_fp and link_mtime > (local_updated_at + 1.0):
+                    # 链接解析插件的配置比本地 auth 更新，且关键凭证字段发生了刷新
+                    should_use_link = True
+
+            if should_use_link:
+                cookie = link_cookie
+                local_updated_at = link_mtime or time.time()
+                local_source = "link_parser"
+                logger.info(f"[MusicTogether] 已自动同步链接解析插件的 {PLATFORM_LABELS[plat]} 保活 Cookie")
+
+            self._auth_updated_at[plat] = local_updated_at
+            self._auth_source[plat] = local_source
 
             if cookie:
                 self.clients[plat].set_cookie(cookie)
                 self.logged_in_map[plat] = bool(self.clients[plat].has_login_cookie)
+                if should_use_link:
+                    try:
+                        self.save_auth(plat, source="link_parser", updated_at=local_updated_at)
+                    except Exception:
+                        pass
 
-    def save_auth(self, platform: str | None = None) -> None:
+    def sync_cookies_from_link_parser(
+        self,
+        *,
+        platform: str | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """检测链接解析插件配置文件变化，自动同步更新后的保活 Cookie。
+
+        - 若未检测到链接解析插件配置文件，静默跳过；
+        - 若链接解析插件里某平台的保活 Cookie 关键字段已刷新且文件更新时间更新（或 force=True），
+          立即同步到内存客户端、清空音频 URL 缓存并持久化到本地 auth 文件；
+        - 若本地刚手动扫码/粘贴更新了更新的 Cookie（updated_at 更新），不会被旧文件覆盖。
+        """
+        if not self.import_cookie_from_link_parser and not force:
+            return {"ok": True, "available": False, "synced": []}
+        if not self._link_parser_cfg_path.exists():
+            return {"ok": True, "available": False, "synced": []}
+
+        try:
+            current_mtime = float(self._link_parser_cfg_path.stat().st_mtime)
+        except OSError:
+            return {"ok": True, "available": False, "synced": []}
+
+        if not force and current_mtime <= self._last_synced_link_mtime:
+            return {"ok": True, "available": True, "synced": []}
+
+        mtime, link_cookies = self._read_link_parser_cookies()
+        self._last_synced_link_mtime = max(self._last_synced_link_mtime, mtime)
+        targets = (
+            [normalize_platform(platform, default=self.platform)]
+            if platform
+            else list(SUPPORTED_PLATFORMS)
+        )
+
+        synced: list[str] = []
+        for plat in targets:
+            link_cookie = link_cookies.get(plat, "")
+            if not link_cookie:
+                continue
+            link_fp = _extract_cookie_fingerprint(plat, link_cookie)
+            cur_cookie = self.clients[plat].cookie_string
+            cur_fp = _extract_cookie_fingerprint(plat, cur_cookie)
+
+            if not force:
+                # 凭证未变化时无需重复覆写
+                if link_fp and link_fp == cur_fp:
+                    self._last_synced_link_fp[plat] = link_fp
+                    continue
+                # 如果链接解析插件上次已同步过同一份旧指纹，且本地后来手动更新过，不倒退覆盖
+                if (
+                    link_fp
+                    and link_fp == self._last_synced_link_fp.get(plat)
+                    and cur_cookie
+                ):
+                    continue
+                # 若本地登录态时间更新且非空，不覆盖更新的手动登录凭证
+                if (
+                    cur_cookie
+                    and self._auth_source.get(plat) != "link_parser"
+                    and self._auth_updated_at.get(plat, 0.0) > (mtime + 1.0)
+                ):
+                    self._last_synced_link_fp[plat] = link_fp
+                    continue
+
+            if link_cookie != cur_cookie:
+                self.clients[plat].set_cookie(link_cookie)
+                self.logged_in_map[plat] = bool(self.clients[plat].has_login_cookie)
+                self._auth_updated_at[plat] = mtime or time.time()
+                self._auth_source[plat] = "link_parser"
+                self._last_synced_link_fp[plat] = link_fp
+                try:
+                    self.save_auth(plat, source="link_parser", updated_at=self._auth_updated_at[plat])
+                except Exception:
+                    pass
+                synced.append(plat)
+                logger.info(
+                    f"[MusicTogether] 检测到链接解析插件已刷新 {PLATFORM_LABELS[plat]} 保活 Cookie，已自动同步"
+                )
+            else:
+                self._last_synced_link_fp[plat] = link_fp
+
+        return {
+            "ok": True,
+            "available": True,
+            "synced": synced,
+            "mtime": mtime,
+        }
+
+    def save_auth(
+        self,
+        platform: str | None = None,
+        *,
+        source: str | None = None,
+        updated_at: float | None = None,
+    ) -> None:
         plat = normalize_platform(platform, default=self.platform) if platform else self.platform
+        ts = float(updated_at) if updated_at is not None else time.time()
+        src = str(source or self._auth_source.get(plat) or "local")
+        self._auth_updated_at[plat] = ts
+        self._auth_source[plat] = src
         payload = {
             "platform": plat,
             "cookie": self.clients[plat].cookie_string,
             "profile": self.profiles.get(plat),
-            "updated_at": time.time(),
+            "source": src,
+            "updated_at": ts,
         }
         self.auth_files[plat].write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -266,8 +503,18 @@ class MusicRoomService:
             if "auto_recommend" in data:
                 self.auto_recommend = bool(data["auto_recommend"])
             self.recommend_source = str(data.get("recommend_source") or "auto")
-            if data.get("quality"):
-                self.default_quality = normalize_quality_level(data.get("quality"), default=self.default_quality)
+            raw_pq = data.get("platform_qualities")
+            if isinstance(raw_pq, dict):
+                for p in SUPPORTED_PLATFORMS:
+                    if raw_pq.get(p):
+                        self.platform_qualities[p] = normalize_platform_quality(
+                            p, raw_pq.get(p), default=self.platform_qualities[p]
+                        )
+            elif data.get("quality"):
+                self.platform_qualities[self.platform] = normalize_platform_quality(
+                    self.platform, data.get("quality"), default=self.platform_qualities[self.platform]
+                )
+            self.default_quality = self.platform_qualities[self.platform]
         except Exception as exc:
             logger.warning(f"[MusicTogether] 读取播放状态失败: {exc}")
 
@@ -284,6 +531,7 @@ class MusicRoomService:
                 "auto_recommend": self.auto_recommend,
                 "recommend_source": self.recommend_source,
                 "quality": self.default_quality,
+                "platform_qualities": dict(self.platform_qualities),
                 "history": self.history[:60],
                 "updated_at": time.time(),
             }
@@ -312,6 +560,10 @@ class MusicRoomService:
             self._sync_active_to_platform_bucket()
             self.is_playing = False
             self.platform = target
+            self.default_quality = self.platform_qualities.get(
+                target, normalize_platform_quality(target, self.default_quality, default="lossless")
+            )
+            self.sync_cookies_from_link_parser(platform=target)
             self._restore_platform_bucket(target)
             self.current_lyrics = {"song_id": "", "lines": [], "instrumental": False}
             self.current_stream_meta = {}
@@ -402,17 +654,19 @@ class MusicRoomService:
 
     # ================= 登录状态刷新 =================
 
-    async def refresh_account(self, *, platform: str | None = None) -> dict[str, Any]:
+    async def refresh_account(self, *, platform: str | None = None, source: str | None = None) -> dict[str, Any]:
         plat = normalize_platform(platform, default=self.platform) if platform else self.platform
         status = await self.clients[plat].get_account_status()
         self.logged_in_map[plat] = bool(status.get("logged_in"))
         self.profiles[plat] = status.get("profile") if self.logged_in_map[plat] else None
-        self.save_auth(plat)
+        keep_ts = self._auth_updated_at.get(plat) or time.time()
+        self.save_auth(plat, source=source or self._auth_source.get(plat) or "local", updated_at=keep_ts if source is None else time.time())
         if plat == self.platform:
             await self.broadcast_state()
         return {"platform": plat, "logged_in": self.logged_in_map[plat], "profile": self.profiles[plat]}
 
     async def refresh_all_accounts(self) -> None:
+        self.sync_cookies_from_link_parser()
         for plat in SUPPORTED_PLATFORMS:
             if self.clients[plat].has_login_cookie:
                 try:
@@ -420,10 +674,16 @@ class MusicRoomService:
                 except Exception as exc:
                     logger.debug(f"[MusicTogether] 刷新 {plat} 登录态失败: {exc}")
 
-    async def set_cookie_and_verify(self, raw_cookie: str, *, platform: str | None = None) -> dict[str, Any]:
+    async def set_cookie_and_verify(
+        self,
+        raw_cookie: str,
+        *,
+        platform: str | None = None,
+        source: str = "manual",
+    ) -> dict[str, Any]:
         plat = normalize_platform(platform, default=self.platform) if platform else self.platform
         self.clients[plat].set_cookie(raw_cookie)
-        res = await self.refresh_account(platform=plat)
+        res = await self.refresh_account(platform=plat, source=source)
         return res
 
     async def logout(self, *, platform: str | None = None) -> dict[str, Any]:
@@ -431,7 +691,7 @@ class MusicRoomService:
         self.clients[plat].set_cookie("")
         self.logged_in_map[plat] = False
         self.profiles[plat] = None
-        self.save_auth(plat)
+        self.save_auth(plat, source="logout", updated_at=time.time())
         if plat == self.platform:
             await self.broadcast_state()
         return {"platform": plat, "logged_in": False, "profile": None}
@@ -557,7 +817,15 @@ class MusicRoomService:
             "auto_recommend": self.auto_recommend,
             "recommend_source": self.recommend_source,
             "quality": self.default_quality,
-            "quality_label": QUALITY_LABELS.get(self.default_quality, self.default_quality),
+            "quality_label": get_quality_label(self.platform, self.default_quality),
+            "platform_qualities": dict(self.platform_qualities),
+            "quality_options": [
+                {"value": v, "label": lbl}
+                for v, lbl in PLATFORM_QUALITY_OPTIONS.get(self.platform, NETEASE_QUALITY_OPTIONS)
+            ],
+            "link_parser_sync_available": self._link_parser_cfg_path.exists(),
+            "link_parser_sync_enabled": self.import_cookie_from_link_parser,
+            "auth_source": self._auth_source.get(self.platform, "local"),
             "last_action_by": self.last_action_by,
             "last_action_note": self.last_action_note,
             "last_activity_at": self.last_activity_at,
@@ -616,6 +884,8 @@ class MusicRoomService:
         sid = str(track.get("id") or "")
         if not sid:
             return
+        # 播放前顺手检测链接解析插件是否刷新了保活 Cookie
+        self.sync_cookies_from_link_parser(platform=self.platform)
         # 若曲目携带 media_mid，同步预热到 QQ 客户端缓存，避免二次查详情
         if self.platform == "qq" and isinstance(self.client, QQMusicClient) and sid not in self.client._track_detail_cache:
             self.client._track_detail_cache[sid] = dict(track)
@@ -981,15 +1251,16 @@ class MusicRoomService:
             if recommend_source in ("auto", "fm", "daily"):
                 self.recommend_source = recommend_source
             if quality is not None:
-                norm_q = normalize_quality_level(quality, default="")
+                norm_q = normalize_platform_quality(self.platform, quality, default="")
                 if norm_q and norm_q != self.default_quality:
                     self.default_quality = norm_q
+                    self.platform_qualities[self.platform] = norm_q
                     quality_changed = True
                     self.position_sec = self.estimated_position_sec()
                     self.position_updated_at = time.time()
                     if self.current_track:
                         await self._prepare_current_track_assets()
-                    self.last_action_note = f"{actor}把音质切到了{QUALITY_LABELS.get(norm_q, norm_q)}"
+                    self.last_action_note = f"{actor}把音质切到了{get_quality_label(self.platform, norm_q)}"
             self.last_activity_at = time.time()
             self.last_action_by = actor
             self._save_state()
@@ -1003,7 +1274,7 @@ class MusicRoomService:
             "auto_recommend": self.auto_recommend,
             "recommend_source": self.recommend_source,
             "quality": self.default_quality,
-            "quality_label": QUALITY_LABELS.get(self.default_quality, self.default_quality),
+            "quality_label": get_quality_label(self.platform, self.default_quality),
             "stream_meta": self.current_stream_meta,
         }
 

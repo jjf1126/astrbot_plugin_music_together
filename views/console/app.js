@@ -18,6 +18,39 @@
     }
     return base;
   }
+  const CONSOLE_QUALITY_OPTIONS = {
+    netease: [
+      ['jymaster', '超清母带 (jymaster)'],
+      ['sky', '沉浸环绕声 (sky)'],
+      ['jyeffect', '高清环绕声 (jyeffect)'],
+      ['hires', 'Hi-Res (hires)'],
+      ['lossless', 'SQ 无损 (lossless · 默认)'],
+      ['exhigh', '极高音质 (exhigh)'],
+      ['higher', '较高音质 (higher)'],
+      ['standard', '标准音质 (standard)'],
+    ],
+    qq: [
+      ['master', '臻品母带 (master)'],
+      ['atmos_2', '臻品全景声 (atmos_2)'],
+      ['hires', 'Hi-Res (hires)'],
+      ['lossless', 'SQ 无损 (lossless · 默认)'],
+      ['exhigh', 'HQ 高品质 (exhigh)'],
+      ['higher', '标准音质 (higher)'],
+      ['standard', '流畅音质 (standard)'],
+    ],
+  };
+
+  function renderConsoleQualities(plat, selected) {
+    const sel = document.getElementById('cfgQuality');
+    const opts = CONSOLE_QUALITY_OPTIONS[plat === 'qq' ? 'qq' : 'netease'];
+    sel.innerHTML = opts.map(([v, label]) => `<option value="${v}">${label}</option>`).join('');
+    sel.value = opts.some(([v]) => v === selected) ? selected : 'lossless';
+  }
+
+  document.getElementById('cfgPlatform').addEventListener('change', (ev) => {
+    renderConsoleQualities(ev.target.value, document.getElementById('cfgQuality').value);
+  });
+
   async function load() {
     try {
       const b = await waitBridge();
@@ -38,8 +71,10 @@
 
       document.getElementById('cfgPort').value = d.web_port || 7230;
       document.getElementById('cfgPublic').value = d.public_base_url || '';
-      document.getElementById('cfgPlatform').value = d.default_platform || rt.platform || 'netease';
-      document.getElementById('cfgQuality').value = d.default_quality || 'lossless';
+      const activePlat = d.default_platform || rt.platform || 'netease';
+      document.getElementById('cfgPlatform').value = activePlat;
+      renderConsoleQualities(activePlat, d.default_quality || 'lossless');
+      document.getElementById('cfgSyncLinkParser').checked = d.import_cookie_from_link_parser !== false;
       document.getElementById('cfgInject').checked = d.auto_inject_context !== false;
       document.getElementById('cfgPrivateOnly').checked = d.private_chat_only_inject !== false;
       document.getElementById('cfgAutoRec').checked = d.auto_recommend_enabled !== false;
@@ -60,6 +95,7 @@
         public_base_url: document.getElementById('cfgPublic').value.trim(),
         default_platform: document.getElementById('cfgPlatform').value,
         default_quality: document.getElementById('cfgQuality').value,
+        import_cookie_from_link_parser: document.getElementById('cfgSyncLinkParser').checked,
         auto_inject_context: document.getElementById('cfgInject').checked,
         private_chat_only_inject: document.getElementById('cfgPrivateOnly').checked,
         auto_recommend_enabled: document.getElementById('cfgAutoRec').checked,

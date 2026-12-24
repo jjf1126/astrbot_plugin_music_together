@@ -1221,7 +1221,10 @@
       <div class="qr-stage">
         <img id="qrImg" class="qr-img" alt="登录二维码" />
         <div id="qrStatus" style="font-size:13px;color:var(--text-dim);">正在生成二维码…</div>
-        <button id="btnRefreshQr" class="chip-btn" type="button">刷新二维码</button>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;">
+          <button id="btnRefreshQr" class="chip-btn" type="button">刷新二维码</button>
+          <button id="btnSyncLinkParser" class="chip-btn" type="button" style="display:none;" title="从链接解析插件立即同步最新保活 Cookie">从链接解析同步 Cookie</button>
+        </div>
       </div>
       <details style="font-size:12.5px;color:var(--text-dim);">
         <summary id="cookieSummaryText" style="cursor:pointer;">或者直接粘贴网易云 Cookie（含 MUSIC_U）</summary>
@@ -1318,6 +1321,16 @@
         playlistHeader: '我的网易云歌单 & 推荐歌单',
         cookieSummary: '或者直接粘贴网易云 Cookie（含 MUSIC_U）',
         cookiePlaceholder: '粘贴含 MUSIC_U=... 的完整网易云 Cookie 字符串',
+        qualities: [
+          { value: 'jymaster', label: '超清母带' },
+          { value: 'sky', label: '沉浸环绕声' },
+          { value: 'jyeffect', label: '高清环绕声' },
+          { value: 'hires', label: 'Hi-Res' },
+          { value: 'lossless', label: 'SQ 无损' },
+          { value: 'exhigh', label: '极高音质' },
+          { value: 'higher', label: '较高音质' },
+          { value: 'standard', label: '标准音质' },
+        ],
       },
       qq: {
         label: 'QQ音乐',
@@ -1331,11 +1344,60 @@
         playlistHeader: '我的 QQ 音乐歌单 & 推荐歌单',
         cookieSummary: '或者直接粘贴 QQ 音乐网页 Cookie（含 qm_keyst / uin）',
         cookiePlaceholder: '粘贴从 y.qq.com 复制的完整 Cookie（需含 uin 和 qm_keyst）',
+        qualities: [
+          { value: 'master', label: '臻品母带' },
+          { value: 'atmos_2', label: '臻品全景声' },
+          { value: 'hires', label: 'Hi-Res' },
+          { value: 'lossless', label: 'SQ 无损' },
+          { value: 'exhigh', label: 'HQ 高品质' },
+          { value: 'higher', label: '标准音质' },
+          { value: 'standard', label: '流畅音质' },
+        ],
       },
     };
 
     function getPlatMeta(p) {
       return PLATFORM_META[p === 'qq' ? 'qq' : 'netease'];
+    }
+
+    function getQualityLabelForPlatform(plat, lv) {
+      const pMeta = getPlatMeta(plat);
+      const found = (pMeta.qualities || []).find((q) => q.value === lv);
+      if (found) return found.label;
+      const fallback = {
+        jymaster: '超清母带',
+        master: '臻品母带',
+        sky: '沉浸环绕声',
+        atmos_2: '臻品全景声',
+        atmos_51: '臻品音质',
+        jyeffect: '高清环绕声',
+        hires: 'Hi-Res',
+        lossless: 'SQ 无损',
+        exhigh: plat === 'qq' ? 'HQ 高品质' : '极高音质',
+        higher: plat === 'qq' ? '标准音质' : '较高音质',
+        standard: plat === 'qq' ? '流畅音质' : '标准音质',
+        trial: '试听片段',
+        outer: '标准',
+      };
+      return fallback[lv] || lv || '';
+    }
+
+    let renderedQualityPlatform = '';
+    function renderQualityOptions(plat, serverOptions = null) {
+      const p = plat === 'qq' ? 'qq' : 'netease';
+      const opts = Array.isArray(serverOptions) && serverOptions.length
+        ? serverOptions
+        : getPlatMeta(p).qualities;
+      const key = p + ':' + opts.map((o) => `${o.value}=${o.label}`).join(',');
+      if (renderedQualityPlatform === key) return;
+      renderedQualityPlatform = key;
+      const prev = qualitySelect.value;
+      qualitySelect.innerHTML = opts
+        .map((o) => `<option value="${esc(o.value)}">${esc(o.label)}</option>`)
+        .join('');
+      if (opts.some((o) => o.value === prev)) {
+        qualitySelect.value = prev;
+      }
     }
 
     function formatCoverUrl(url, size = 500) {
@@ -1446,6 +1508,7 @@
       btnAutoRec.textContent = state.auto_recommend ? '✦ 自动续播' : '✧ 自动续播关';
       btnMode.textContent = MODE_ICON[state.play_mode] || '⇄';
       btnMode.title = '播放模式：' + (MODE_LABEL[state.play_mode] || '顺序');
+      renderQualityOptions(activePlatform, state.quality_options);
       if (state.quality && qualitySelect.value !== state.quality) {
         qualitySelect.value = state.quality;
       }
@@ -1483,21 +1546,11 @@
       trackArtist.textContent = track.artist || '未知歌手';
       trackAlbum.textContent = track.album ? `专辑 · ${track.album}` : pMeta.label;
       const meta = state.stream_meta || {};
-      const lvMap = {
-        jymaster: '超清母带',
-        sky: '沉浸环绕声',
-        jyeffect: '高清环绕声',
-        hires: 'Hi-Res',
-        lossless: 'SQ 无损',
-        exhigh: '极高音质',
-        higher: '较高音质',
-        standard: '标准音质',
-        outer: '标准',
-      };
-      const actualLabel = meta.level_label || lvMap[meta.level] || (track.vip ? 'VIP' : '播放中');
+      const actualLabel = meta.level_label || getQualityLabelForPlatform(activePlatform, meta.level) || (track.vip ? 'VIP' : '播放中');
+      const requestedLabel = state.quality_label || getQualityLabelForPlatform(activePlatform, state.quality);
       qualityBadge.textContent = actualLabel;
       qualityBadge.title = meta.downgraded
-        ? `首选 ${lvMap[state.quality] || state.quality}，当前账号/曲目自动取最高可用：${actualLabel}`
+        ? `首选 ${requestedLabel}，当前账号/曲目自动取最高可用：${actualLabel}`
         : `当前实际音质：${actualLabel}${meta.br ? ' · ' + Math.round(meta.br / 1000) + 'kbps' : ''}`;
       trialBadge.style.display = meta.is_trial ? 'inline-flex' : 'none';
 
@@ -2163,8 +2216,13 @@
       document.getElementById('cookieInput').placeholder = pMeta.cookiePlaceholder;
       document.getElementById('cookieInput').value = '';
       loginModal.classList.add('show');
+      const syncBtn = document.getElementById('btnSyncLinkParser');
+      if (syncBtn) {
+        syncBtn.style.display = state && state.link_parser_sync_available ? 'inline-flex' : 'none';
+      }
       if (state && state.logged_in && state.profile) {
-        document.getElementById('accountSummary').textContent = `当前已登录 ${pMeta.label}：${state.profile.nickname}（ID: ${state.profile.user_id}），扫码或保存新 Cookie 可切换账号。`;
+        const srcHint = state.auth_source === 'link_parser' ? ' · 来自链接解析保活自动同步' : '';
+        document.getElementById('accountSummary').textContent = `当前已登录 ${pMeta.label}：${state.profile.nickname}（ID: ${state.profile.user_id}${srcHint}），扫码或保存新 Cookie 可切换账号。`;
       } else {
         document.getElementById('accountSummary').textContent = activePlatform === 'qq'
           ? '登录 QQ 音乐后可同步「我喜欢」、自建/收藏歌单、每日30首与绿钻无损曲库。'
@@ -2174,6 +2232,31 @@
     });
     document.getElementById('btnCloseLogin').addEventListener('click', closeLoginModal);
     document.getElementById('btnRefreshQr').addEventListener('click', startQrLogin);
+    const btnSyncLinkParser = document.getElementById('btnSyncLinkParser');
+    if (btnSyncLinkParser) {
+      btnSyncLinkParser.addEventListener('click', async () => {
+        const pMeta = getPlatMeta(activePlatform);
+        btnSyncLinkParser.disabled = true;
+        btnSyncLinkParser.textContent = '正在同步…';
+        try {
+          const res = await api('/api/auth/sync-link-parser', 'POST', { platform: activePlatform });
+          if (!res.ok) throw new Error(res.error || '同步失败');
+          if (res.logged_in) {
+            showToast(`已从链接解析插件同步 ${pMeta.label} Cookie：` + (res.profile?.nickname || '已连接'));
+            closeLoginModal();
+            document.getElementById('playlistGrid').dataset.loaded = '';
+            loadDiscover();
+          } else {
+            showToast(`已同步，但链接解析插件里的 ${pMeta.label} Cookie 暂未通过登录校验`);
+          }
+        } catch (err) {
+          showToast('同步失败：' + err.message);
+        } finally {
+          btnSyncLinkParser.disabled = false;
+          btnSyncLinkParser.textContent = '从链接解析同步 Cookie';
+        }
+      });
+    }
     loginModal.addEventListener('click', (e) => { if (e.target === loginModal) closeLoginModal(); });
 
     document.getElementById('btnSaveCookie').addEventListener('click', async () => {

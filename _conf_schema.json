@@ -64,11 +64,11 @@
     "options": ["netease", "qq"]
   },
   "default_quality": {
-    "description": "默认首选音质级别（无权限或曲目不支持时自动降级取最高可用音质）",
+    "description": "默认首选音质级别（按平台自动映射，无权限或曲目不支持时自动降级取最高可用音质）",
     "type": "string",
-    "hint": "jymaster(超清母带) / hires(Hi-Res) / lossless(SQ 无损，默认) / exhigh(极高) / higher(较高) / standard(标准)；普通账号或无无损音源会自动回退到最高可用音质。",
+    "hint": "网易云支持 jymaster/sky/jyeffect/hires/lossless/exhigh/higher/standard；QQ音乐支持 master(臻品母带)/atmos_2(臻品全景声)/hires/lossless(SQ无损)/exhigh(HQ高品质)/higher(标准)/standard(流畅)。",
     "default": "lossless",
-    "options": ["jymaster", "hires", "lossless", "exhigh", "higher", "standard"]
+    "options": ["jymaster", "master", "atmos_2", "sky", "jyeffect", "hires", "lossless", "exhigh", "higher", "standard"]
   },
   "auto_recommend_enabled": {
     "description": "队列播完时默认开启自动推荐续播",
@@ -78,9 +78,9 @@
     "obvious_hint": true
   },
   "import_cookie_from_link_parser": {
-    "description": "首次启动时若未登录，自动复用链接解析插件已保存的网易云 / QQ音乐 Cookie",
+    "description": "检测到链接解析插件时，自动同步其保活的网易云 / QQ音乐 Cookie",
     "type": "bool",
-    "hint": "开启后可省去首次扫码步骤；仍可在网页里随时重新扫码或切换账号。",
+    "hint": "开启后不仅首次启动会导入，后续链接解析插件定时保活刷新 Cookie 时也会自动跟踪同步，避免凭证过期掉试听。",
     "default": true
   },
   "use_plugin_data_dir": {

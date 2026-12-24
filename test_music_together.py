@@ -282,3 +282,79 @@ async def test_live_qq_music_connectivity():
             assert pl_detail.get("playlist") is not None
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+async def test_link_parser_cookie_auto_sync_and_platform_quality(tmp_path: Path):
+    """验证链接解析插件保活 Cookie 自动同步（含更新覆盖与手动优先保护）及双平台独立音质体系。"""
+    import os
+    import time
+
+    # 模拟 AstrBot 目录结构: tmp_path/plugin_data/astrbot_plugin_music_together 与 tmp_path/config/...
+    data_dir = tmp_path / "plugin_data" / "astrbot_plugin_music_together"
+    cfg_dir = tmp_path / "config"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    link_cfg = cfg_dir / "astrbot_plugin_link_context_parser_config.json"
+
+    link_cfg.write_text(
+        json.dumps(
+            {
+                "cookies": {
+                    "qq_music_cookies": "uin=10001; qm_keyst=KEY_V1; qqmusic_key=KEY_V1",
+                    "netease_music_cookies": "MUSIC_U=N_V1; __csrf=c1",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    room = MusicRoomService(
+        data_dir=data_dir,
+        default_platform="qq",
+        default_quality="master",
+        import_cookie_from_link_parser=True,
+    )
+    assert room.clients["qq"].auth_key == "KEY_V1"
+    assert "MUSIC_U=N_V1" in room.clients["netease"].cookie_string
+
+    # 验证双平台音质独立划分与标签
+    snap_qq = room.build_snapshot(include_lyrics=False)
+    assert snap_qq["quality"] == "master"
+    assert snap_qq["quality_label"] == "臻品母带"
+    qq_vals = [o["value"] for o in snap_qq["quality_options"]]
+    assert "master" in qq_vals and "atmos_2" in qq_vals and "jymaster" not in qq_vals
+
+    await room.switch_platform("netease", actor="测试")
+    snap_ne = room.build_snapshot(include_lyrics=False)
+    assert snap_ne["quality"] == "jymaster"
+    assert snap_ne["quality_label"] == "超清母带"
+    ne_vals = [o["value"] for o in snap_ne["quality_options"]]
+    assert "jymaster" in ne_vals and "sky" in ne_vals
+
+    # 模拟链接解析插件后台保活刷新了更新的 QQ 音乐 Cookie
+    future_ts = time.time() + 10.0
+    link_cfg.write_text(
+        json.dumps(
+            {
+                "cookies": {
+                    "qq_music_cookies": "uin=10001; qm_keyst=KEY_V2; qqmusic_key=KEY_V2",
+                    "netease_music_cookies": "MUSIC_U=N_V1; __csrf=c1",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.utime(link_cfg, (future_ts, future_ts))
+
+    sync_res = room.sync_cookies_from_link_parser()
+    assert sync_res["ok"] is True
+    assert sync_res["synced"] == ["qq"]
+    assert room.clients["qq"].auth_key == "KEY_V2"
+
+    # 若本地手动写入了更新的 Cookie，旧文件时间戳变动不应倒退覆盖
+    room.clients["qq"].set_cookie("uin=10001; qm_keyst=KEY_MANUAL; qqmusic_key=KEY_MANUAL")
+    room.save_auth("qq", source="manual", updated_at=future_ts + 20.0)
+    os.utime(link_cfg, (future_ts + 5.0, future_ts + 5.0))
+    sync_res2 = room.sync_cookies_from_link_parser()
+    assert sync_res2["synced"] == []
+    assert room.clients["qq"].auth_key == "KEY_MANUAL"

@@ -1,6 +1,6 @@
 # astrbot_plugin_music_together
 
-网易云音乐与 QQ 音乐双平台「一起听歌」独立网页与 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 同步插件。
+网易云音乐与 QQ 音乐双平台「一起听歌」独立网页与 AstrBot 同步插件。
 
 启用插件后会在独立端口提供一个支持桌面端与移动端的听歌网页，支持**自由切换网易云音乐 / QQ 音乐并自动记住上次使用的平台**，将当前平台、播放歌曲、进度与正在唱到的歌词实时注入对话上下文，同时提供完整 LLM 工具链让 AI 查进度、切平台、搜歌、点歌切歌、暂停/继续、调整音质与开启推荐漫游。
 
@@ -10,14 +10,15 @@
   - 支持「网易云音乐」与「QQ 音乐」双平台，网页顶部和 AI 工具均可一键切换
   - 切换时自动保存各平台独立的播放队列、当前曲目、播放进度与循环模式，下次打开默认恢复上次使用的平台
   - 双平台各自独立管理扫码 / Cookie 登录态，互不覆盖
+  - 检测到链接解析插件时，支持自动跟踪同步其保活刷新的网易云 / QQ 音乐 Cookie，避免凭证过期掉试听
 - **独立同步网页播放器（FastAPI + WebSocket）**
   - 动态封面氛围背景、桌面端布局与移动端自适应界面
   - 实时滚动歌词（支持双语翻译歌词与点击歌词跳转进度）
   - 网易云支持二维码扫码与手动粘贴 Cookie（`MUSIC_U`）登录；QQ 音乐支持 QQ / 微信扫码与手动粘贴网页 Cookie（`uin` + `qm_keyst`）登录
   - 支持在线搜歌、个人歌单、每日推荐 / 每日30首、私人漫游 / 猜你喜欢、相似歌曲漫游与队列播完自动续播
-  - 多档音质选择（超清母带 / Hi-Res / SQ 无损 / 极高 / 较高 / 标准），无权限或无对应音源时自动降级至最高可用完整音质
-  - 内置后端音频流代理（支持 `Range` 分片拖动与各平台独立 Referer），解决浏览器跨域与鉴权播放限制
-  - 可选 HTTP Basic Auth 外层访问密码锁
+  - **双平台独立音质体系**：网易云支持超清母带 / 沉浸环绕声 / 高清环绕声 / Hi-Res / SQ 无损 / 极高 / 较高 / 标准；QQ 音乐支持臻品母带 / 臻品全景声 / Hi-Res / SQ 无损 / HQ 高品质 / 标准 / 流畅，无权限或无对应音源时自动降级至最高可用完整音质
+  - 内置后端音频流代理（支持 Range 分片拖动与各平台独立 Referer），解决浏览器跨域与鉴权播放限制
+  - **长效登录保护门卫**：启用访问锁后提供独立登录页与「记住这台设备」签名 HttpOnly Cookie（最长 365 天，并向下兼容 HTTP Basic Auth），改密后旧设备凭证自动失效
 - **对话实时感知**
   - 自动在 LLM 请求前注入当前平台、当前曲目、播放进度、附近歌词与队列概览
   - 支持开启「仅私聊注入」，避免在群聊中泄露私人听歌状态
@@ -29,7 +30,7 @@
   - `music_together_control`：切换平台、播放、暂停、上一首、下一首、切到指定序号、调进度、切音质、切循环模式、开关自动推荐与队列管理
   - `music_together_recommend`：开启私人漫游/猜你喜欢、每日推荐/每日30首、相似漫游、追加推荐、列出/播放个人歌单
 - **AstrBot WebUI 插件设置页**
-  - 内置设置台视图，可直接查看当前平台与登录状态、打开播放器并修改端口、默认平台、音质、访问锁与同步开关
+  - 内置设置台视图，可直接查看当前平台与登录状态、打开播放器并修改端口、默认平台、按平台动态联动的音质档位、保活 Cookie 同步、访问锁与上下文同步开关
 
 ## 安装方式
 
@@ -60,16 +61,16 @@ pip install -r requirements.txt
 | `web_port` | `7230` | 独立网页播放器监听端口 |
 | `web_host` | `0.0.0.0` | 监听地址，仅本机访问可改为 `127.0.0.1` |
 | `public_base_url` | `""` | 可选外部访问地址（如反向代理域名或 `http://IP:端口`） |
-| `auth_enabled` | `false` | 是否启用 HTTP Basic Auth 外层密码锁（公网暴露时建议开启） |
+| `auth_enabled` | `false` | 是否启用网页外层访问密码锁（支持记住设备 Cookie 与 Basic Auth，公网暴露时建议开启） |
 | `auth_username` | `""` | 开启访问锁后的用户名 |
 | `auth_password` | `""` | 开启访问锁后的密码 |
 | `auto_inject_context` | `true` | 是否自动向对话注入当前平台、歌曲与实时歌词 |
 | `inject_when_paused` | `true` | 暂停时是否仍保留最近播放状态 |
 | `private_chat_only_inject` | `true` | 是否仅在私聊中注入一起听歌状态 |
 | `default_platform` | `netease` | 默认音乐平台（`netease` / `qq`）；切换后会自动记住上次使用的平台 |
-| `default_quality` | `lossless` | 默认首选音质级别 |
+| `default_quality` | `lossless` | 默认首选音质级别（按平台自动映射并在无权限时自动降级） |
 | `auto_recommend_enabled` | `true` | 队列播完后是否默认开启自动推荐续播 |
-| `import_cookie_from_link_parser` | `true` | 首次启动未登录时是否自动复用链接解析插件已保存的 Cookie |
+| `import_cookie_from_link_parser` | `true` | 检测到链接解析插件时是否自动跟踪同步其保活的网易云 / QQ 音乐 Cookie |
 | `use_plugin_data_dir` | `true` | 将登录态与队列保存在 `data/plugin_data/astrbot_plugin_music_together`，更新插件不丢数据 |
 
 ## 常用指令
@@ -83,4 +84,4 @@ pip install -r requirements.txt
 
 ## License
 
-[MIT](./LICENSE)
+MIT

@@ -16,18 +16,44 @@ from .netease_client import (
     DEFAULT_UA,
     QUALITY_LABELS,
     _mime_type_for_audio,
-    normalize_quality_level,
     parse_cookie_str,
     parse_lrc_lines,
     serialize_cookie_dict,
 )
 
-# 统一音质名 -> QQ 音乐文件名前缀、扩展名与实际档位映射
-# 说明：QQ 音乐普通网页端/非加密流常用前缀：
-#   RS01 (Hi-Res FLAC), F000 (SQ FLAC), M800 (320k MP3), M500 (128k MP3), C400 (96k M4A)
+# QQ 音乐原生音质档位定义（按从高到低排列，用于前端展示与校验）
+QQ_QUALITY_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("master", "臻品母带"),
+    ("atmos_2", "臻品全景声"),
+    ("hires", "Hi-Res"),
+    ("lossless", "SQ 无损"),
+    ("exhigh", "HQ 高品质"),
+    ("higher", "标准音质"),
+    ("standard", "流畅音质"),
+)
+
+QQ_QUALITY_LABELS: dict[str, str] = {
+    "master": "臻品母带",
+    "atmos_2": "臻品全景声",
+    "atmos_51": "臻品音质",
+    "hires": "Hi-Res",
+    "lossless": "SQ 无损",
+    "exhigh": "HQ 高品质",
+    "higher": "标准音质",
+    "standard": "流畅音质",
+    "trial": "试听片段",
+}
+
+# QQ 音乐音质名 -> (文件名前缀, 扩展名, 参考码率, 规范档位名)
+# 说明：
+#   AI00 (臻品母带 FLAC), Q000 (臻品全景声 FLAC), Q001 (臻品音质 FLAC),
+#   RS01 (Hi-Res FLAC), F000 (SQ 无损 FLAC),
+#   M800 (HQ 高品质 320k MP3), M500 (标准 128k MP3), C400 (流畅 96k M4A)
 #   RS02 (试听片段 MP3，用于 VIP 曲目未登录/无绿钻时的试听兜底)
 QQ_QUALITY_SPECS: dict[str, tuple[str, str, int, str]] = {
-    "jymaster": ("RS01", "flac", 1411000, "jymaster"),
+    "master": ("AI00", "flac", 1920000, "master"),
+    "atmos_2": ("Q000", "flac", 1411000, "atmos_2"),
+    "atmos_51": ("Q001", "flac", 1411000, "atmos_51"),
     "hires": ("RS01", "flac", 1411000, "hires"),
     "lossless": ("F000", "flac", 999000, "lossless"),
     "exhigh": ("M800", "mp3", 320000, "exhigh"),
@@ -36,15 +62,46 @@ QQ_QUALITY_SPECS: dict[str, tuple[str, str, int, str]] = {
 }
 
 QQ_QUALITY_FALLBACK: dict[str, tuple[str, ...]] = {
-    "jymaster": ("hires", "lossless", "exhigh", "higher", "standard"),
-    "sky": ("lossless", "exhigh", "higher", "standard"),
-    "jyeffect": ("lossless", "exhigh", "higher", "standard"),
+    "master": ("master", "hires", "lossless", "exhigh", "higher", "standard"),
+    "atmos_2": ("atmos_2", "atmos_51", "lossless", "exhigh", "higher", "standard"),
+    "atmos_51": ("atmos_51", "atmos_2", "lossless", "exhigh", "higher", "standard"),
     "hires": ("hires", "lossless", "exhigh", "higher", "standard"),
     "lossless": ("lossless", "exhigh", "higher", "standard"),
     "exhigh": ("exhigh", "higher", "standard"),
     "higher": ("higher", "standard"),
-    "standard": ("higher", "standard"),
+    "standard": ("standard", "higher"),
 }
+
+# 兼容网易云/常用别名映射到 QQ 音乐原生档位
+_QQ_QUALITY_ALIAS: dict[str, str] = {
+    "master": "master",
+    "jymaster": "master",
+    "atmos": "atmos_2",
+    "atmos_2": "atmos_2",
+    "sky": "atmos_2",
+    "atmos_51": "atmos_51",
+    "jyeffect": "atmos_51",
+    "hires": "hires",
+    "hi-res": "hires",
+    "lossless": "lossless",
+    "sq": "lossless",
+    "flac": "lossless",
+    "exhigh": "exhigh",
+    "hq": "exhigh",
+    "320": "exhigh",
+    "higher": "higher",
+    "128": "higher",
+    "standard": "standard",
+    "low": "standard",
+    "96": "standard",
+}
+
+
+def normalize_qq_quality(level: str | None, default: str = "lossless") -> str:
+    val = str(level or "").strip().lower()
+    if val in _QQ_QUALITY_ALIAS:
+        return _QQ_QUALITY_ALIAS[val]
+    return default
 
 
 def compute_qq_gtk(key: str) -> int:
@@ -1339,7 +1396,7 @@ class QQMusicClient:
         if not sid:
             return {"ok": False, "error": "无效歌曲 ID"}
 
-        requested_level = normalize_quality_level(level, default="lossless")
+        requested_level = normalize_qq_quality(level, default="lossless")
         cache_key = (sid, requested_level)
         now = time.time()
         cached = self._url_cache.get(cache_key)
@@ -1373,7 +1430,7 @@ class QQMusicClient:
             tfn = f"RS02{trial_mid}.mp3"
             if tfn not in seen_fn:
                 seen_fn.add(tfn)
-                candidates.append((tfn, "mp3", "higher", 128000, True))
+                candidates.append((tfn, "mp3", "trial", 128000, True))
 
         sip, infos = await self._batch_vkey_query(songmid, [c[0] for c in candidates])
 
@@ -1419,7 +1476,7 @@ class QQMusicClient:
             "mime_type": _mime_type_for_audio(picked_ext),
             "requested_level": requested_level,
             "level": picked_level,
-            "level_label": QUALITY_LABELS.get(picked_level, picked_level),
+            "level_label": QQ_QUALITY_LABELS.get(picked_level, QUALITY_LABELS.get(picked_level, picked_level)),
             "downgraded": downgraded,
             "is_trial": picked_trial,
             "platform": "qq",

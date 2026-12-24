@@ -102,7 +102,7 @@
           </select>
         </div>
         <div class="field">
-          <label for="cfgQuality">默认首选音质（不可用时自动降级取最高）</label>
+          <label for="cfgQuality">默认首选音质（按平台动态划分，不可用时自动降级取最高）</label>
           <select id="cfgQuality">
             <option value="jymaster">超清母带 (jymaster)</option>
             <option value="hires">Hi-Res (hires)</option>
@@ -112,6 +112,10 @@
             <option value="standard">标准 (standard)</option>
           </select>
         </div>
+      </div>
+      <div class="switch-row">
+        <div><div>自动同步链接解析插件的保活 Cookie</div><div class="sub">检测到链接解析插件时，自动跟踪其刷新的网易云 / QQ音乐保活 Cookie</div></div>
+        <input id="cfgSyncLinkParser" type="checkbox" />
       </div>
       <div class="switch-row">
         <div><div>对话上下文实时注入当前歌曲与歌词</div><div class="sub">开启后无需额外提问，聊天时直接知道当前在放什么歌、唱到哪一句</div></div>
