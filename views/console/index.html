@@ -137,8 +137,45 @@
         <div class="field"><label for="cfgUser">访问用户名</label><input id="cfgUser" type="text" /></div>
         <div class="field"><label for="cfgPwd">访问密码（留空不修改，填 CLEAR 清空）</label><input id="cfgPwd" type="password" /></div>
       </div>
+
+      <div class="title" style="font-size:15px;margin-top:6px;">操作日志与听歌视角自定义</div>
+      <div class="grid">
+        <div class="field">
+          <label for="cfgWebActorQQ">网页操作者对应 QQ 号（留空自动取最近私聊 QQ 昵称）</label>
+          <input id="cfgWebActorQQ" type="text" placeholder="例如 123456789（留空自动读取）" />
+        </div>
+        <div class="field">
+          <label for="cfgWebActorOverride">网页操作者显示名覆写（可选，留空自动用 QQ 昵称）</label>
+          <input id="cfgWebActorOverride" type="text" placeholder="当前生效：自动读取" />
+        </div>
+        <div class="field">
+          <label for="cfgLogRetention">操作日志保留时长（分钟，0=不按时间清理）</label>
+          <input id="cfgLogRetention" type="number" min="0" max="525600" />
+        </div>
+        <div class="field">
+          <label for="cfgBotLogMins">Bot 视角可见操作日志时长（分钟，0=不展示）</label>
+          <input id="cfgBotLogMins" type="number" min="0" max="525600" />
+        </div>
+        <div class="field">
+          <label for="cfgBotLogMax">Bot 视角最多展示日志条数（1-50）</label>
+          <input id="cfgBotLogMax" type="number" min="1" max="50" />
+        </div>
+        <div class="field">
+          <label for="cfgLyricBefore">听歌视角当前歌词向前句数</label>
+          <input id="cfgLyricBefore" type="number" min="0" max="30" />
+        </div>
+        <div class="field">
+          <label for="cfgLyricAfter">听歌视角当前歌词向后句数</label>
+          <input id="cfgLyricAfter" type="number" min="0" max="30" />
+        </div>
+      </div>
+      <div class="field">
+        <label for="cfgCustomPrompt">自定义听歌状态视角提示词模板（留空使用内置默认模板）</label>
+        <textarea id="cfgCustomPrompt" rows="6" style="width:100%;padding:10px 11px;border-radius:10px;border:1px solid rgba(255,255,255,0.14);background:#0d121d;color:#fff;font-size:12.5px;font-family:monospace;resize:vertical;" placeholder="留空使用默认模板；支持 {status_label} {platform_label} {track_name} {track_artist} {position} {duration} {last_action} {recent_actions_block} {upcoming_block} {lyrics_block} 等变量"></textarea>
+      </div>
       <div style="display:flex;align-items:center;gap:12px;">
         <button id="btnSave" class="btn" type="button">保存设置</button>
+        <button id="btnFillDefaultTpl" class="btn secondary" type="button">填入默认视角模板</button>
         <span id="msg" class="status"></span>
       </div>
     </div>

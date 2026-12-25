@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -160,7 +159,11 @@ async def test_quality_default_lossless_and_auto_downgrade(tmp_path: Path):
 @pytest.mark.asyncio
 async def test_live_netease_connectivity():
     """真实联网验证网易云搜索、歌词、音频直链与复用 Cookie 账号态。"""
-    cookie = os.environ.get("NETEASE_TEST_COOKIE", "").strip()
+    cfg_path = Path("/AstrBot/data/config/astrbot_plugin_link_context_parser_config.json")
+    cookie = ""
+    if cfg_path.exists():
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+        cookie = str(((cfg.get("cookies") or {}).get("netease_music_cookies")) or "").strip()
 
     client = NeteaseClient(cookie=cookie)
     try:
@@ -246,7 +249,11 @@ async def test_live_qq_music_connectivity():
     """真实联网验证 QQ 音乐搜索、歌词、每日30首、猜你喜欢、相似歌曲、个人歌单与音频直链。"""
     from astrbot_plugin_music_together.qq_client import QQMusicClient
 
-    cookie = os.environ.get("QQ_MUSIC_TEST_COOKIE", "").strip()
+    cfg_path = Path("/AstrBot/data/config/astrbot_plugin_link_context_parser_config.json")
+    cookie = ""
+    if cfg_path.exists():
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+        cookie = str(((cfg.get("cookies") or {}).get("qq_music_cookies")) or "").strip()
 
     client = QQMusicClient(cookie=cookie)
     try:
@@ -358,3 +365,219 @@ async def test_link_parser_cookie_auto_sync_and_platform_quality(tmp_path: Path)
     sync_res2 = room.sync_cookies_from_link_parser()
     assert sync_res2["synced"] == []
     assert room.clients["qq"].auth_key == "KEY_MANUAL"
+
+
+@pytest.mark.asyncio
+async def test_action_logs_custom_prompt_lyric_range_and_auto_next(tmp_path: Path):
+    """验证操作日志留存与可见窗口、自定义视角提示词与歌词范围、以及双平台自动连播/防重入/单曲循环。"""
+    import time as _time
+
+    room = MusicRoomService(
+        data_dir=tmp_path,
+        default_quality="lossless",
+        auto_recommend_enabled=True,
+        import_cookie_from_link_parser=False,
+        action_log_retention_minutes=60,
+        bot_visible_log_minutes=15,
+        lyric_context_before=1,
+        lyric_context_after=3,
+    )
+    sample_lyrics = {
+        "song_id": "s1",
+        "lines": [
+            {"time_ms": 0, "time_sec": 0.0, "text": "第一句", "ttext": ""},
+            {"time_ms": 10000, "time_sec": 10.0, "text": "第二句", "ttext": ""},
+            {"time_ms": 20000, "time_sec": 20.0, "text": "第三句当前", "ttext": ""},
+            {"time_ms": 30000, "time_sec": 30.0, "text": "第四句", "ttext": ""},
+            {"time_ms": 40000, "time_sec": 40.0, "text": "第五句", "ttext": ""},
+            {"time_ms": 50000, "time_sec": 50.0, "text": "第六句", "ttext": ""},
+            {"time_ms": 60000, "time_sec": 60.0, "text": "第七句超界", "ttext": ""},
+        ],
+        "instrumental": False,
+    }
+    for plat in ("netease", "qq"):
+        room.clients[plat].get_lyrics = AsyncMock(return_value=sample_lyrics)
+        room.clients[plat].get_song_url = AsyncMock(
+            return_value={"ok": True, "song_id": "s1", "url": "https://example.com/1.mp3", "level": "lossless", "br": 999000, "is_trial": False, "type": "flac"}
+        )
+        room.clients[plat].get_similar_songs = AsyncMock(
+            return_value=[
+                {"id": f"{plat}_rec1", "name": f"{plat}推荐曲", "artist": "歌手R", "album": "", "cover": "", "duration_sec": 200.0, "vip": False}
+            ]
+        )
+        room.clients[plat].get_personal_fm = AsyncMock(return_value=[])
+        room.clients[plat].get_daily_recommend = AsyncMock(return_value=[])
+
+    # 1) 写入一条 40 分钟前（在保留期内但超出 Bot 15 分钟可见窗口）和一条 90 分钟前（超出保留期）的日志
+    now = _time.time()
+    room.action_logs.append(
+        {
+            "id": "old_40m",
+            "ts": now - 40 * 60,
+            "time_text": "20:00:00",
+            "datetime_text": "2026-12-25 20:00:00",
+            "actor": "测试助手",
+            "action": "play_track",
+            "summary": "测试助手点了《四十分钟前的歌》",
+            "platform": "netease",
+            "platform_label": "网易云音乐",
+            "track_id": "old1",
+            "track_name": "四十分钟前的歌",
+        }
+    )
+    room.action_logs.append(
+        {
+            "id": "expired_90m",
+            "ts": now - 90 * 60,
+            "time_text": "19:00:00",
+            "datetime_text": "2026-12-25 19:00:00",
+            "actor": "网页端",
+            "action": "next",
+            "summary": "网页端切到了《九十分钟前过期歌》",
+            "platform": "netease",
+            "platform_label": "网易云音乐",
+            "track_id": "old2",
+            "track_name": "九十分钟前过期歌",
+        }
+    )
+
+    t1 = {"id": "s1", "name": "测试曲一", "artist": "歌手一", "album": "专一", "cover": "", "duration_sec": 180.0, "vip": False}
+    await room.play_track(t1, actor="测试助手")
+    await room.seek(21.0, actor="网页端")
+
+    # 过期 90 分钟的日志应被自动清理；40 分钟前的仍在全部日志中，但不在 Bot 15 分钟可见视角里
+    all_logs = room.get_action_logs(limit=50)
+    summaries_all = [x["summary"] for x in all_logs]
+    assert any("四十分钟前的歌" in s for s in summaries_all)
+    assert not any("九十分钟前过期歌" in s for s in summaries_all)
+    assert any("测试助手点了《测试曲一》" in s for s in summaries_all)
+    assert any("网页端把进度调到了" in s for s in summaries_all)
+
+    ctx = room.build_llm_context_block()
+    assert "测试助手点了《测试曲一》" in ctx
+    assert "四十分钟前的歌" not in ctx
+    # 歌词范围：前 1 句（第二句）、当前（第三句当前）、后 3 句（第四、五、六句）；第一句与第七句不出现
+    assert "第一句" not in ctx
+    assert "第二句" in ctx
+    assert "▶ [00:20] 第三句当前" in ctx
+    assert "第六句" in ctx
+    assert "第七句超界" not in ctx
+
+    # 2) 自定义提示词模板生效，且自动包裹标签
+    room.update_runtime_preferences(
+        lyric_context_before=0,
+        lyric_context_after=1,
+        custom_context_prompt="【自定义】正在放《{track_name}》({position}/{duration})\n歌词:\n{lyrics}\n记录:\n{recent_actions}",
+    )
+    custom_ctx = room.build_llm_context_block()
+    assert custom_ctx.startswith("<music_together_live_status>")
+    assert "【自定义】正在放《测试曲一》" in custom_ctx
+    assert "第二句" not in custom_ctx
+    assert "第三句当前" in custom_ctx
+    assert "第四句" in custom_ctx
+    assert "第五句" not in custom_ctx
+
+    # 3) 单曲循环自然播完返回 replay=True；随机/顺序单曲队列在开启自动续播时自动补入推荐并切歌；多端防重入生效
+    await room.set_modes(play_mode="repeat_one", actor="网页端")
+    rep = await room.next_track(actor="网页端", ended_naturally=True, expected_song_id="s1")
+    assert rep["ok"] is True and rep["replay"] is True
+    assert room.current_track["id"] == "s1"
+
+    # 切到 shuffle 模式且队列只有 1 首时，自然播完也应自动补推荐并跳到新歌
+    await room.set_modes(play_mode="shuffle", actor="网页端")
+    room._last_natural_end_at = 0.0
+    nxt_ne = await room.next_track(actor="网页端", ended_naturally=True, expected_song_id="s1")
+    assert nxt_ne["ok"] is True and nxt_ne["appended_recommend"] >= 1
+    assert room.current_track["id"] == "netease_rec1"
+
+    # 多端重复上报旧 song_id="s1" 的 ended 应被 deduped，不会跳过刚切到的新歌
+    dup = await room.next_track(actor="网页端", ended_naturally=True, expected_song_id="s1")
+    assert dup["ok"] is True and dup.get("deduped") is True
+    assert room.current_track["id"] == "netease_rec1"
+
+    # 切到 QQ 音乐，验证同样能自动补推荐连播
+    await room.switch_platform("qq", actor="网页端")
+    t_qq = {"id": "qq1", "name": "QQ测试曲", "artist": "歌手Q", "album": "", "cover": "", "duration_sec": 210.0, "vip": False}
+    await room.play_track(t_qq, actor="网页端")
+    room._last_natural_end_at = 0.0
+    nxt_qq = await room.next_track(actor="网页端", ended_naturally=True, expected_song_id="qq1")
+    assert nxt_qq["ok"] is True and nxt_qq["appended_recommend"] >= 1
+    assert room.current_track["id"] == "qq_rec1"
+
+
+@pytest.mark.asyncio
+async def test_like_toggle_simi_persist_and_web_actor_nickname(tmp_path):
+    """验证：1) 红心状态同步与再次点击取消；2) 相似漫游切歌后保持选中且持续按相似补歌；3) 网页操作者 QQ 昵称持久化。"""
+    room = MusicRoomService(
+        data_dir=tmp_path,
+        import_cookie_from_link_parser=False,
+        default_platform="netease",
+    )
+    room.clients["netease"].get_lyrics = AsyncMock(return_value={"song_id": "s1", "lines": [], "instrumental": True})
+    room.clients["netease"].get_song_url = AsyncMock(
+        return_value={"ok": True, "song_id": "s1", "url": "https://example.com/a.mp3", "level": "lossless", "level_label": "SQ 无损"}
+    )
+    room.clients["netease"].like_song = AsyncMock(
+        side_effect=lambda sid, like=True: {"ok": True, "code": 200, "liked": bool(like)}
+    )
+    simi_calls: list[str] = []
+
+    async def _fake_simi(sid: str):
+        simi_calls.append(sid)
+        if len(simi_calls) == 1:
+            return [
+                {"id": "simi_1", "name": "相似曲1", "artist": "歌手S", "album": "", "cover": "", "duration_sec": 190.0, "vip": False},
+                {"id": "simi_2", "name": "相似曲2", "artist": "歌手S", "album": "", "cover": "", "duration_sec": 195.0, "vip": False},
+            ]
+        return [
+            {"id": "simi_3", "name": "相似曲3", "artist": "歌手S", "album": "", "cover": "", "duration_sec": 200.0, "vip": False},
+        ]
+
+    room.clients["netease"].get_similar_songs = AsyncMock(side_effect=_fake_simi)
+    room.clients["netease"].get_personal_fm = AsyncMock(return_value=[])
+    room.clients["netease"].get_daily_recommend = AsyncMock(return_value=[])
+
+    # 1) 网页操作者昵称读取设置与持久化
+    assert room.get_web_actor_name() == "网页端"
+    room.set_web_actor_name("测试QQ昵称", source="qq_event")
+    assert room.get_web_actor_name() == "测试QQ昵称"
+
+    seed_track = {"id": "seed_0", "name": "种子歌曲", "artist": "歌手A", "album": "", "cover": "", "duration_sec": 200.0, "vip": False}
+    await room.play_track(seed_track, actor=room.get_web_actor_name())
+    assert room.build_snapshot(include_lyrics=False)["current_track_liked"] is False
+    assert "测试QQ昵称点了《种子歌曲》" in room.last_action_note
+
+    # 2) 点红心 -> 已红心，再次点 -> 取消红心
+    r_like = await room.set_track_like("seed_0", like=None, actor=room.get_web_actor_name())
+    assert r_like["ok"] is True and r_like["liked"] is True and r_like["current_track_liked"] is True
+    assert room.build_snapshot(include_lyrics=False)["current_track_liked"] is True
+
+    r_unlike = await room.set_track_like("seed_0", like=None, actor=room.get_web_actor_name())
+    assert r_unlike["ok"] is True and r_unlike["liked"] is False and r_unlike["current_track_liked"] is False
+    assert room.build_snapshot(include_lyrics=False)["current_track_liked"] is False
+
+    # 3) 开启相似漫游 -> recommend_source 保持为 simi，切歌后持续生效并在播完队列时继续拉取相似歌曲
+    r_simi = await room.start_recommend_radio(mode="simi", actor=room.get_web_actor_name())
+    assert r_simi["ok"] is True
+    snap1 = room.build_snapshot(include_lyrics=False)
+    assert snap1["recommend_source"] == "simi"
+    assert snap1["simi_seed_track"]["id"] == "seed_0"
+    assert room.current_track["id"] == "simi_1"
+
+    # 切到队列第二首，相似漫游状态仍保持选中
+    await room.next_track(actor=room.get_web_actor_name())
+    assert room.current_track["id"] == "simi_2"
+    assert room.recommend_source == "simi"
+
+    # 再切下一首，到达队列末尾时自动按相似漫游持续补入 simi_3
+    nxt = await room.next_track(actor=room.get_web_actor_name())
+    assert nxt["ok"] is True and nxt["appended_recommend"] >= 1
+    assert room.current_track["id"] == "simi_3"
+    assert room.recommend_source == "simi"
+    assert len(simi_calls) >= 2
+
+    # 重启重载后，昵称与相似漫游状态仍保留
+    room2 = MusicRoomService(data_dir=tmp_path, import_cookie_from_link_parser=False, default_platform="netease")
+    assert room2.get_web_actor_name() == "测试QQ昵称"
+    assert room2.recommend_source == "simi"
+

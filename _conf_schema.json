@@ -56,6 +56,54 @@
     "hint": "默认开启，避免在群聊里泄露私人听歌记录。",
     "default": true
   },
+  "web_actor_qq": {
+    "description": "网页端操作者对应的 QQ 号（可选）",
+    "type": "string",
+    "hint": "留空时自动读取最近私聊用户的 QQ 昵称；填写 QQ 号则优先按该 QQ 号实时读取对应昵称，用于操作日志与 AI 听歌视角显示。",
+    "default": ""
+  },
+  "web_actor_name_override": {
+    "description": "网页端操作者自定义显示名称（可选）",
+    "type": "string",
+    "hint": "留空则自动使用对应 QQ 昵称（读取不到时回退为“网页端”）；填写后强制以此名称显示。",
+    "default": ""
+  },
+  "action_log_retention_minutes": {
+    "description": "操作记录日志保留时长（分钟）",
+    "type": "int",
+    "hint": "记录每次切歌、点歌、暂停、切平台、调进度等操作人（网页端 / 具体 Bot 名称）与内容；0 表示仅保留内存上限不按时间清理，默认 1440（24 小时）。",
+    "default": 1440
+  },
+  "bot_visible_log_minutes": {
+    "description": "Bot 对话视角可见的近期操作记录时长（分钟）",
+    "type": "int",
+    "hint": "控制注入到 AI 听歌状态里的操作日志只包含最近多少分钟内的记录；0 表示不在视角中展示历史操作列表，默认 30 分钟。",
+    "default": 30
+  },
+  "bot_visible_log_max_items": {
+    "description": "Bot 对话视角最多展示的操作记录条数",
+    "type": "int",
+    "hint": "避免高频切歌撑爆上下文，默认最多注入最近 10 条（可在 1-50 间调整）。",
+    "default": 10
+  },
+  "lyric_context_before": {
+    "description": "听歌视角中当前歌词向前显示的句数",
+    "type": "int",
+    "hint": "例如填 2 表示额外显示当前句之前的 2 句歌词；填 0 表示不显示前面的歌词。",
+    "default": 2
+  },
+  "lyric_context_after": {
+    "description": "听歌视角中当前歌词向后显示的句数",
+    "type": "int",
+    "hint": "例如填 2 表示额外显示当前句之后的 2 句歌词；填 0 表示不显示后面的歌词。",
+    "default": 2
+  },
+  "custom_context_prompt": {
+    "description": "自定义听歌状态视角提示词模板（留空使用默认模板）",
+    "type": "text",
+    "hint": "支持占位符：{status_label} {platform_label} {online_clients} {track_name} {track_artist} {track_album} {track_album_part} {track_id} {position} {duration} {auto_recommend_text} {play_mode} {queue_total} {last_action} {recent_actions} {upcoming} {lyrics} {lyric_before} {lyric_after} {bot_log_minutes}。留空时使用内置完整模板。",
+    "default": ""
+  },
   "default_platform": {
     "description": "默认音乐平台（切换平台后会自动记住上次使用的平台）",
     "type": "string",

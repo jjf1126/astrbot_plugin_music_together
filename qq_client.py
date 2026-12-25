@@ -1246,6 +1246,55 @@ class QQMusicClient:
             pass
         return tracks[:limit]
 
+    async def get_liked_song_ids(self, user_id: str = "") -> set[str]:
+        """获取当前 QQ 音乐账号“我喜欢”(dirid=201) 的歌曲 ID 集合（同时收录 songmid 与数字 songId）。"""
+        uid = _clean_uin(user_id or self.uin)
+        if not self.has_login_cookie or uid == "0":
+            return set()
+        liked_tid = ""
+        try:
+            res = await self.musicu_post(
+                {
+                    "self_pl": {
+                        "module": "music.musicasset.PlaylistBaseRead",
+                        "method": "GetPlaylistByUin",
+                        "param": {"uin": uid},
+                    }
+                }
+            )
+            v_pl = ((res.get("self_pl") or {}).get("data") or {}).get("v_playlist") or []
+            for pl in v_pl:
+                if not isinstance(pl, dict):
+                    continue
+                if int(pl.get("dirId") or pl.get("dirid") or 0) == 201 or "我喜欢" in str(pl.get("dirName") or ""):
+                    tid = str(pl.get("tid") or "").strip()
+                    if tid and tid != "0":
+                        liked_tid = tid
+                        break
+        except Exception:
+            pass
+        if not liked_tid:
+            return set()
+
+        ids: set[str] = set()
+        try:
+            ov = await self.get_playlist_overview(liked_tid)
+            for mid in ov.get("track_ids") or []:
+                s = str(mid or "").strip()
+                if s:
+                    ids.add(s)
+            for k, trk in (ov.get("initial_tracks") or {}).items():
+                if k:
+                    ids.add(str(k))
+                if isinstance(trk, dict):
+                    for field in ("id", "song_mid", "song_id"):
+                        val = str(trk.get(field) or "").strip()
+                        if val:
+                            ids.add(val)
+        except Exception:
+            pass
+        return ids
+
     async def like_song(self, song_id: str, like: bool = True) -> dict[str, Any]:
         """收藏/取消收藏到 QQ 音乐“我喜欢”(dirid=201)。"""
         if not self.has_login_cookie:

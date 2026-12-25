@@ -81,12 +81,29 @@
       document.getElementById('cfgAuth').checked = !!d.auth_enabled;
       document.getElementById('cfgUser').value = d.auth_username || '';
       document.getElementById('cfgPwd').value = '';
+      document.getElementById('cfgWebActorQQ').value = d.web_actor_qq || '';
+      const ovEl = document.getElementById('cfgWebActorOverride');
+      ovEl.value = d.web_actor_name_override || '';
+      ovEl.placeholder = `当前生效：${d.resolved_web_actor_name || '网页端'}`;
+      document.getElementById('cfgLogRetention').value = String(d.action_log_retention_minutes ?? 1440);
+      document.getElementById('cfgBotLogMins').value = String(d.bot_visible_log_minutes ?? 30);
+      document.getElementById('cfgBotLogMax').value = String(d.bot_visible_log_max_items ?? 10);
+      document.getElementById('cfgLyricBefore').value = String(d.lyric_context_before ?? 2);
+      document.getElementById('cfgLyricAfter').value = String(d.lyric_context_after ?? 2);
+      document.getElementById('cfgCustomPrompt').value = d.custom_context_prompt || '';
+      window.__mtDefaultPrompt = d.default_context_prompt || '';
       msg.textContent = '已加载最新状态。';
     } catch (e) {
       msg.textContent = '读取失败：' + (e.message || e);
     }
   }
   document.getElementById('btnReload').addEventListener('click', load);
+  document.getElementById('btnFillDefaultTpl').addEventListener('click', () => {
+    if (window.__mtDefaultPrompt) {
+      document.getElementById('cfgCustomPrompt').value = window.__mtDefaultPrompt;
+      msg.textContent = '已填入默认视角模板，修改后点击保存设置即可生效。';
+    }
+  });
   document.getElementById('btnSave').addEventListener('click', async () => {
     try {
       const b = await waitBridge();
@@ -102,6 +119,14 @@
         auth_enabled: document.getElementById('cfgAuth').checked,
         auth_username: document.getElementById('cfgUser').value.trim(),
         auth_password: document.getElementById('cfgPwd').value,
+        web_actor_qq: document.getElementById('cfgWebActorQQ').value.trim(),
+        web_actor_name_override: document.getElementById('cfgWebActorOverride').value.trim(),
+        action_log_retention_minutes: parseInt(document.getElementById('cfgLogRetention').value, 10) || 0,
+        bot_visible_log_minutes: parseInt(document.getElementById('cfgBotLogMins').value, 10) || 0,
+        bot_visible_log_max_items: parseInt(document.getElementById('cfgBotLogMax').value, 10) || 10,
+        lyric_context_before: parseInt(document.getElementById('cfgLyricBefore').value, 10) || 0,
+        lyric_context_after: parseInt(document.getElementById('cfgLyricAfter').value, 10) || 0,
+        custom_context_prompt: document.getElementById('cfgCustomPrompt').value,
       };
       await b.apiPost('settings', payload);
       msg.textContent = '设置已保存。';

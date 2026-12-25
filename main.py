@@ -47,6 +47,7 @@ except ImportError as exc:
     raise ImportError("请确认已安装依赖: pip install fastapi uvicorn aiohttp pycryptodome qrcode pillow") from exc
 
 from .music_service import (
+    DEFAULT_CONTEXT_PROMPT_TEMPLATE,
     PLATFORM_LABELS,
     MusicRoomService,
     format_mmss,
@@ -79,7 +80,7 @@ def _const_eq(a: str, b: str) -> bool:
 
 @register(
     PLUGIN_NAME,
-    "jjf1126",
+    "Alkaid",
     "网易云/QQ音乐双平台一起听歌独立网页与同步工具：自由切换并记住上次平台、实时歌词滚动、搜歌选歌、每日推荐/私人漫游自动续播与 AI 实时感知切歌",
     "1.2.0",
     "https://github.com/jjf1126/astrbot_plugin_music_together",
@@ -109,6 +110,22 @@ class MusicTogetherPlugin(Star):
             auto_recommend_enabled=bool(self.config.get("auto_recommend_enabled", True)),
             import_cookie_from_link_parser=bool(self.config.get("import_cookie_from_link_parser", True)),
             default_platform=default_plat,
+            action_log_retention_minutes=self._parse_int_range(
+                self.config.get("action_log_retention_minutes", 1440), 1440, 0, 525600
+            ),
+            bot_visible_log_minutes=self._parse_int_range(
+                self.config.get("bot_visible_log_minutes", 30), 30, 0, 525600
+            ),
+            bot_visible_log_max_items=self._parse_int_range(
+                self.config.get("bot_visible_log_max_items", 10), 10, 1, 50
+            ),
+            lyric_context_before=self._parse_int_range(
+                self.config.get("lyric_context_before", 2), 2, 0, 30
+            ),
+            lyric_context_after=self._parse_int_range(
+                self.config.get("lyric_context_after", 2), 2, 0, 30
+            ),
+            custom_context_prompt=str(self.config.get("custom_context_prompt", "") or ""),
         )
 
         self.app = self._create_fastapi_app()
@@ -116,6 +133,7 @@ class MusicTogetherPlugin(Star):
         self._server_task: asyncio.Task | None = None
         self._init_task: asyncio.Task | None = None
         self._cookie_sync_task: asyncio.Task | None = None
+        self._auto_advance_task: asyncio.Task | None = None
         self._register_web_apis()
 
         try:
@@ -123,10 +141,12 @@ class MusicTogetherPlugin(Star):
             self._server_task = loop.create_task(self._start_server())
             self._init_task = loop.create_task(self._startup_refresh())
             self._cookie_sync_task = loop.create_task(self._cookie_sync_loop())
+            self._auto_advance_task = loop.create_task(self._auto_advance_loop())
         except RuntimeError:
             self._server_task = None
             self._init_task = None
             self._cookie_sync_task = None
+            self._auto_advance_task = None
 
         logger.info(
             f"[MusicTogether] 一起听歌插件初始化完成 | 端口: {self.web_port} | 默认平台: {self.room.platform_label} | 数据目录: {self.data_dir}"
@@ -145,6 +165,14 @@ class MusicTogetherPlugin(Star):
             "auto_inject_context": True,
             "inject_when_paused": True,
             "private_chat_only_inject": True,
+            "web_actor_qq": "",
+            "web_actor_name_override": "",
+            "action_log_retention_minutes": 1440,
+            "bot_visible_log_minutes": 30,
+            "bot_visible_log_max_items": 10,
+            "lyric_context_before": 2,
+            "lyric_context_after": 2,
+            "custom_context_prompt": "",
             "default_platform": "netease",
             "default_quality": "lossless",
             "auto_recommend_enabled": True,
@@ -177,6 +205,323 @@ class MusicTogetherPlugin(Star):
             pass
         return fallback
 
+    @staticmethod
+    def _parse_int_range(raw: Any, fallback: int, min_val: int, max_val: int) -> int:
+        try:
+            if raw is None or raw == "":
+                return fallback
+            val = int(raw)
+            return max(min_val, min(max_val, val))
+        except (TypeError, ValueError):
+            return fallback
+
+    def _resolve_bot_actor_name(self, event: AstrMessageEvent | None) -> str:
+        """动态识别当前调用工具的 Bot 名称，支持多 Bot / 多人设环境。"""
+        if event is None:
+            return "Bot"
+        bot_uin = ""
+        try:
+            bot_uin = str(event.get_self_id() or "").strip()
+        except Exception:
+            bot_uin = ""
+
+        account_id = ""
+        try:
+            umo = str(getattr(event, "unified_msg_origin", "") or "")
+            if ":" in umo:
+                account_id = umo.split(":", 1)[0].strip()
+        except Exception:
+            account_id = ""
+        if not account_id:
+            getter = getattr(event, "get_platform_id", None)
+            if callable(getter):
+                try:
+                    account_id = str(getter() or "").strip()
+                except Exception:
+                    pass
+
+        # 1) 优先从关系图谱插件读取已配置的角色昵称（最贴合多 Bot 称呼）
+        try:
+            get_all_stars = getattr(self.context, "get_all_stars", None)
+            if callable(get_all_stars):
+                for star_meta in get_all_stars() or []:
+                    inst = getattr(star_meta, "star_cls", None)
+                    if inst is None or not hasattr(inst, "get_graph_manager"):
+                        continue
+                    gm = inst.get_graph_manager()
+                    nodes = (gm.get_graph() or {}).get("nodes") or []
+                    for node in nodes:
+                        if not isinstance(node, dict) or not node.get("is_bot"):
+                            continue
+                        n_uin = str(node.get("uin") or "").strip()
+                        n_acc = str(node.get("account_id") or "").strip()
+                        if (bot_uin and n_uin and n_uin == bot_uin) or (
+                            account_id and n_acc and n_acc == account_id
+                        ):
+                            nick = str(node.get("nickname") or "").strip()
+                            if nick:
+                                return nick
+        except Exception:
+            pass
+
+        # 2) 从当前会话绑定的 Persona ID 推断（去掉文件夹路径前缀）
+        try:
+            pm = getattr(self.context, "persona_manager", None)
+            umo = str(getattr(event, "unified_msg_origin", "") or "")
+            if pm is not None and umo:
+                for fn_name in ("get_selected_persona", "get_current_persona"):
+                    fn = getattr(pm, fn_name, None)
+                    if callable(fn):
+                        p = fn(umo)
+                        pid = str(getattr(p, "persona_id", "") or "").strip()
+                        if pid:
+                            short = pid.split("/")[-1].strip()
+                            if short and short.lower() not in ("default", "none"):
+                                return short
+        except Exception:
+            pass
+
+        # 3) 从 AstrBot 平台实例的账号配置/登录昵称推断
+        try:
+            platforms = getattr(getattr(self.context, "platform_manager", None), "platform_insts", []) or []
+            for plat in platforms:
+                cfg = getattr(plat, "config", None)
+                meta = plat.meta() if callable(getattr(plat, "meta", None)) else None
+                pid = str(getattr(meta, "id", "") or (cfg.get("id") if isinstance(cfg, dict) else "") or "").strip()
+                if account_id and pid and pid == account_id:
+                    if isinstance(cfg, dict):
+                        for k in ("nickname", "name", "display_name"):
+                            v = str(cfg.get(k) or "").strip()
+                            if v:
+                                return v
+        except Exception:
+            pass
+
+        if account_id:
+            return f"Bot({account_id})"
+        if bot_uin:
+            return f"Bot({bot_uin})"
+        return "Bot"
+
+    def _lookup_relation_graph_user_name(self, uin: str) -> str:
+        """若安装了关系图谱插件，尝试按 QQ 号读取对应人物昵称。"""
+        target_uin = str(uin or "").strip()
+        if not target_uin:
+            return ""
+        try:
+            get_all_stars = getattr(self.context, "get_all_stars", None)
+            if callable(get_all_stars):
+                for star_meta in get_all_stars() or []:
+                    inst = getattr(star_meta, "star_cls", None) or getattr(star_meta, "instance", None)
+                    if inst is None or not hasattr(inst, "get_graph_manager"):
+                        continue
+                    gm = inst.get_graph_manager()
+                    nodes = (gm.get_graph() or {}).get("nodes") or []
+                    for node in nodes:
+                        if not isinstance(node, dict) or node.get("is_bot"):
+                            continue
+                        if str(node.get("uin") or "").strip() == target_uin:
+                            nick = str(node.get("nickname") or node.get("name") or "").strip()
+                            if nick:
+                                return nick
+        except Exception:
+            pass
+        return ""
+
+    async def _fetch_qq_nickname_by_uin(self, uin: str) -> str:
+        """通过已接入的 QQ 平台接口（好友列表 / 陌生人资料）读取对应 QQ 号的实时昵称。"""
+        target_uin = str(uin or "").strip()
+        if not target_uin.isdigit():
+            return ""
+        try:
+            platforms = getattr(getattr(self.context, "platform_manager", None), "platform_insts", []) or []
+            for plat in platforms:
+                bot = getattr(plat, "bot", None)
+                if bot is None:
+                    continue
+                # 1) 查陌生人/用户公开资料（get_stranger_info）
+                get_stranger = getattr(bot, "get_stranger_info", None)
+                if callable(get_stranger):
+                    try:
+                        info = await get_stranger(user_id=int(target_uin))
+                        if isinstance(info, dict):
+                            nick = str(info.get("nickname") or info.get("nick") or "").strip()
+                            if nick:
+                                return nick
+                    except Exception:
+                        pass
+                # 2) 回退查好友列表（get_friend_list）
+                get_friends = getattr(bot, "get_friend_list", None)
+                if callable(get_friends):
+                    try:
+                        friends = await get_friends()
+                        if isinstance(friends, list):
+                            for item in friends:
+                                if isinstance(item, dict) and str(item.get("user_id") or "").strip() == target_uin:
+                                    nick = str(item.get("nickname") or item.get("remark") or "").strip()
+                                    if nick:
+                                        return nick
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        return ""
+
+    def _capture_user_nickname_from_event(self, event: AstrMessageEvent | None) -> str:
+        """从实时会话事件里读取并缓存当前聊天对象的 QQ 昵称（无硬编码，多用户通用）。"""
+        if event is None:
+            return ""
+        override = str(self.config.get("web_actor_name_override", "") or "").strip()
+        if override:
+            self.room.set_web_actor_name(override, source="override")
+            return override
+
+        sender_id = ""
+        try:
+            sender_id = str(event.get_sender_id() or "").strip()
+        except Exception:
+            sender_id = ""
+
+        target_qq = str(self.config.get("web_actor_qq", "") or "").strip()
+        # 如果用户显式指定了对应 QQ 号，仅在该 QQ 发消息时更新（或由启动查询按指定 QQ 读取）
+        if target_qq and sender_id and sender_id != target_qq:
+            return ""
+
+        nick = ""
+        try:
+            sn = str(event.get_sender_name() or "").strip()
+            if sn and sn != sender_id:
+                nick = sn
+        except Exception:
+            pass
+
+        if not nick:
+            try:
+                msg_obj = getattr(event, "message_obj", None)
+                sender = getattr(msg_obj, "sender", None)
+                if sender is not None:
+                    raw_nick = str(getattr(sender, "nickname", "") or getattr(sender, "card", "") or "").strip()
+                    if raw_nick and raw_nick != sender_id:
+                        nick = raw_nick
+            except Exception:
+                pass
+
+        if not nick and sender_id:
+            nick = self._lookup_relation_graph_user_name(sender_id)
+
+        if nick:
+            self.room.set_web_actor_name(nick, source="qq_event")
+            return nick
+        return ""
+
+    async def _resolve_web_actor_name(self, *, force_qq_lookup: bool = False) -> str:
+        """动态解析网页端操作者昵称：手动覆写 > 指定 QQ 实时昵称 > 最近私聊自动读取的 QQ 昵称 > 回退『网页端』。"""
+        override = str(self.config.get("web_actor_name_override", "") or "").strip()
+        if override:
+            self.room.set_web_actor_name(override, source="override")
+            return override
+
+        target_qq = str(self.config.get("web_actor_qq", "") or "").strip()
+        if target_qq and (force_qq_lookup or not self.room.web_actor_name or self.room.web_actor_source != f"qq:{target_qq}"):
+            qq_nick = await self._fetch_qq_nickname_by_uin(target_qq)
+            if not qq_nick:
+                qq_nick = self._lookup_relation_graph_user_name(target_qq)
+            if qq_nick:
+                self.room.set_web_actor_name(qq_nick, source=f"qq:{target_qq}")
+                return qq_nick
+
+        cached = self.room.get_web_actor_name(fallback="")
+        if cached:
+            return cached
+
+        # 若既未配置指定 QQ，也还没收到私聊事件，但当前已登录 QQ 音乐且存在 uin，尝试查一次对应 QQ 昵称
+        qq_prof = self.room.profiles.get("qq") or {}
+        qq_uin = str(qq_prof.get("user_id") or "").strip()
+        if qq_uin.isdigit():
+            qq_nick = await self._fetch_qq_nickname_by_uin(qq_uin)
+            if not qq_nick:
+                qq_nick = str(qq_prof.get("nickname") or "").strip()
+                if qq_nick.startswith("QQ用户 "):
+                    qq_nick = ""
+            if qq_nick:
+                self.room.set_web_actor_name(qq_nick, source="qq_music_uin")
+                return qq_nick
+
+        return "网页端"
+
+    def _current_web_actor_label(self) -> str:
+        override = str(self.config.get("web_actor_name_override", "") or "").strip()
+        if override:
+            return override
+        return self.room.get_web_actor_name(fallback="网页端")
+
+    def _apply_preference_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        updates: dict[str, Any] = {}
+        pref_kwargs: dict[str, Any] = {}
+        if "action_log_retention_minutes" in payload:
+            val = self._parse_int_range(
+                payload.get("action_log_retention_minutes"),
+                self.room.action_log_retention_minutes,
+                0,
+                525600,
+            )
+            updates["action_log_retention_minutes"] = val
+            pref_kwargs["action_log_retention_minutes"] = val
+        if "bot_visible_log_minutes" in payload:
+            val = self._parse_int_range(
+                payload.get("bot_visible_log_minutes"),
+                self.room.bot_visible_log_minutes,
+                0,
+                525600,
+            )
+            updates["bot_visible_log_minutes"] = val
+            pref_kwargs["bot_visible_log_minutes"] = val
+        if "bot_visible_log_max_items" in payload:
+            val = self._parse_int_range(
+                payload.get("bot_visible_log_max_items"),
+                self.room.bot_visible_log_max_items,
+                1,
+                50,
+            )
+            updates["bot_visible_log_max_items"] = val
+            pref_kwargs["bot_visible_log_max_items"] = val
+        if "lyric_context_before" in payload:
+            val = self._parse_int_range(
+                payload.get("lyric_context_before"),
+                self.room.lyric_context_before,
+                0,
+                30,
+            )
+            updates["lyric_context_before"] = val
+            pref_kwargs["lyric_context_before"] = val
+        if "lyric_context_after" in payload:
+            val = self._parse_int_range(
+                payload.get("lyric_context_after"),
+                self.room.lyric_context_after,
+                0,
+                30,
+            )
+            updates["lyric_context_after"] = val
+            pref_kwargs["lyric_context_after"] = val
+        if "custom_context_prompt" in payload:
+            tpl = str(payload.get("custom_context_prompt") or "")
+            updates["custom_context_prompt"] = tpl
+            pref_kwargs["custom_context_prompt"] = tpl
+        if "web_actor_qq" in payload:
+            updates["web_actor_qq"] = str(payload.get("web_actor_qq") or "").strip()
+        if "web_actor_name_override" in payload:
+            ov = str(payload.get("web_actor_name_override") or "").strip()
+            updates["web_actor_name_override"] = ov
+            if ov:
+                self.room.set_web_actor_name(ov, source="override")
+            elif self.room.web_actor_source == "override":
+                self.room.web_actor_name = ""
+                self.room.web_actor_source = "default"
+                self.room._save_state()
+        if pref_kwargs:
+            self.room.update_runtime_preferences(**pref_kwargs)
+        return updates
+
     def _get_player_url(self) -> str:
         if self.public_base_url:
             return self.public_base_url
@@ -194,6 +539,16 @@ class MusicTogetherPlugin(Star):
             "auto_inject_context": bool(self.config.get("auto_inject_context", True)),
             "inject_when_paused": bool(self.config.get("inject_when_paused", True)),
             "private_chat_only_inject": bool(self.config.get("private_chat_only_inject", True)),
+            "web_actor_qq": str(self.config.get("web_actor_qq", "") or ""),
+            "web_actor_name_override": str(self.config.get("web_actor_name_override", "") or ""),
+            "resolved_web_actor_name": self._current_web_actor_label(),
+            "action_log_retention_minutes": self.room.action_log_retention_minutes,
+            "bot_visible_log_minutes": self.room.bot_visible_log_minutes,
+            "bot_visible_log_max_items": self.room.bot_visible_log_max_items,
+            "lyric_context_before": self.room.lyric_context_before,
+            "lyric_context_after": self.room.lyric_context_after,
+            "custom_context_prompt": self.room.custom_context_prompt,
+            "default_context_prompt": DEFAULT_CONTEXT_PROMPT_TEMPLATE,
             "default_platform": self.room.platform,
             "default_quality": normalize_platform_quality(
                 self.room.platform, self.room.default_quality, default="lossless"
@@ -264,7 +619,8 @@ class MusicTogetherPlugin(Star):
         async def api_switch_platform(request: Request):
             body = await request.json()
             plat = str((body or {}).get("platform") or "").strip()
-            res = await self.room.switch_platform(plat, actor="网页端")
+            actor = await self._resolve_web_actor_name()
+            res = await self.room.switch_platform(plat, actor=actor)
             if res.get("ok") and res.get("platform"):
                 self._persist_updates({"default_platform": res["platform"]})
             return res
@@ -285,7 +641,68 @@ class MusicTogetherPlugin(Star):
                     "private_chat_only_inject": private_only,
                     "will_inject": bool(inject_enabled and block),
                     "context_block": block,
+                    "preferences": self.room.get_runtime_preferences(),
+                    "web_actor_qq": str(self.config.get("web_actor_qq", "") or ""),
+                    "web_actor_name_override": str(self.config.get("web_actor_name_override", "") or ""),
+                    "resolved_web_actor_name": await self._resolve_web_actor_name(),
                     "server_time": time.time(),
+                }
+            )
+
+        @app.get("/api/logs")
+        async def api_logs(limit: int = 100, within_minutes: int | None = None):
+            return JSONResponse(
+                {
+                    "ok": True,
+                    "logs": self.room.get_action_logs(within_minutes=within_minutes, limit=limit),
+                    "total": len(self.room.action_logs),
+                    "retention_minutes": self.room.action_log_retention_minutes,
+                    "bot_visible_log_minutes": self.room.bot_visible_log_minutes,
+                    "bot_visible_log_max_items": self.room.bot_visible_log_max_items,
+                }
+            )
+
+        @app.post("/api/logs/clear")
+        async def api_logs_clear():
+            cleared = self.room.clear_action_logs()
+            await self.room.broadcast_state(event_type="state")
+            return JSONResponse({"ok": True, "cleared": cleared})
+
+        @app.get("/api/preferences")
+        async def api_get_preferences():
+            return JSONResponse(
+                {
+                    "ok": True,
+                    "preferences": self.room.get_runtime_preferences(),
+                    "auto_inject_context": bool(self.config.get("auto_inject_context", True)),
+                    "inject_when_paused": bool(self.config.get("inject_when_paused", True)),
+                    "private_chat_only_inject": bool(self.config.get("private_chat_only_inject", True)),
+                    "web_actor_qq": str(self.config.get("web_actor_qq", "") or ""),
+                    "web_actor_name_override": str(self.config.get("web_actor_name_override", "") or ""),
+                    "resolved_web_actor_name": await self._resolve_web_actor_name(),
+                }
+            )
+
+        @app.post("/api/preferences")
+        async def api_save_preferences(request: Request):
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象")
+            updates = self._apply_preference_payload(body)
+            if updates:
+                self._persist_updates(updates)
+            resolved_actor = await self._resolve_web_actor_name(force_qq_lookup=("web_actor_qq" in updates))
+            await self.room.broadcast_state(event_type="state")
+            return JSONResponse(
+                {
+                    "ok": True,
+                    "preferences": self.room.get_runtime_preferences(),
+                    "web_actor_qq": str(self.config.get("web_actor_qq", "") or ""),
+                    "web_actor_name_override": str(self.config.get("web_actor_name_override", "") or ""),
+                    "resolved_web_actor_name": resolved_actor,
+                    "context_block": self.room.build_llm_context_block(
+                        inject_when_paused=bool(self.config.get("inject_when_paused", True))
+                    ),
                 }
             )
 
@@ -340,10 +757,11 @@ class MusicTogetherPlugin(Star):
         async def api_playlist_play_all(playlist_id: str, request: Request):
             body = await request.json() if request.headers.get("content-length") not in (None, "0") else {}
             start_song_id = str((body or {}).get("start_song_id") or "").strip()
+            actor = await self._resolve_web_actor_name()
             return await self.room.play_playlist_all(
                 playlist_id,
                 start_song_id=start_song_id,
-                actor="网页端",
+                actor=actor,
             )
 
         @app.get("/api/queue")
@@ -361,9 +779,10 @@ class MusicTogetherPlugin(Star):
             if not isinstance(track, dict) or not track.get("id"):
                 raise HTTPException(status_code=400, detail="缺少有效曲目信息")
             extra_tracks = body.get("extra_tracks") if isinstance(body.get("extra_tracks"), list) else None
+            actor = await self._resolve_web_actor_name()
             return await self.room.play_track(
                 track,
-                actor="网页端",
+                actor=actor,
                 replace_queue=bool(body.get("replace_queue", False)),
                 extra_tracks=extra_tracks,
             )
@@ -374,61 +793,72 @@ class MusicTogetherPlugin(Star):
             tracks = body.get("tracks") or []
             if not isinstance(tracks, list):
                 raise HTTPException(status_code=400, detail="tracks 必须是列表")
+            actor = await self._resolve_web_actor_name()
             return await self.room.enqueue_tracks(
                 tracks,
                 play_next=bool(body.get("play_next", False)),
-                actor="网页端",
+                actor=actor,
             )
 
         @app.post("/api/queue/remove")
         async def api_queue_remove(request: Request):
             body = await request.json()
-            return await self.room.remove_from_queue(int(body.get("index", -1)), actor="网页端")
+            actor = await self._resolve_web_actor_name()
+            return await self.room.remove_from_queue(int(body.get("index", -1)), actor=actor)
 
         @app.post("/api/queue/clear")
         async def api_queue_clear(request: Request):
             body = await request.json()
-            return await self.room.clear_queue(keep_current=bool(body.get("keep_current", True)), actor="网页端")
+            actor = await self._resolve_web_actor_name()
+            return await self.room.clear_queue(keep_current=bool(body.get("keep_current", True)), actor=actor)
 
         @app.post("/api/control/play")
         async def api_ctrl_play():
-            return await self.room.set_playing(True, actor="网页端")
+            actor = await self._resolve_web_actor_name()
+            return await self.room.set_playing(True, actor=actor)
 
         @app.post("/api/control/pause")
         async def api_ctrl_pause():
-            return await self.room.set_playing(False, actor="网页端")
+            actor = await self._resolve_web_actor_name()
+            return await self.room.set_playing(False, actor=actor)
 
         @app.post("/api/control/next")
         async def api_ctrl_next(request: Request):
             body = await request.json() if request.headers.get("content-length") not in (None, "0") else {}
+            actor = await self._resolve_web_actor_name()
             return await self.room.next_track(
-                actor="网页端",
+                actor=actor,
                 ended_naturally=bool((body or {}).get("ended_naturally", False)),
+                expected_song_id=str((body or {}).get("expected_song_id") or "").strip(),
             )
 
         @app.post("/api/control/prev")
         async def api_ctrl_prev():
-            return await self.room.prev_track(actor="网页端")
+            actor = await self._resolve_web_actor_name()
+            return await self.room.prev_track(actor=actor)
 
         @app.post("/api/control/play_index")
         async def api_ctrl_play_index(request: Request):
             body = await request.json()
-            return await self.room.play_index(int(body.get("index", -1)), actor="网页端")
+            actor = await self._resolve_web_actor_name()
+            return await self.room.play_index(int(body.get("index", -1)), actor=actor)
 
         @app.post("/api/control/seek")
         async def api_ctrl_seek(request: Request):
             body = await request.json()
-            return await self.room.seek(float(body.get("position_sec", 0.0)), actor="网页端")
+            actor = await self._resolve_web_actor_name()
+            return await self.room.seek(float(body.get("position_sec", 0.0)), actor=actor)
 
         @app.post("/api/control/mode")
         async def api_ctrl_mode(request: Request):
             body = await request.json()
+            actor = await self._resolve_web_actor_name()
             res = await self.room.set_modes(
                 play_mode=body.get("play_mode"),
                 auto_recommend=body.get("auto_recommend"),
                 recommend_source=body.get("recommend_source"),
                 quality=body.get("quality"),
-                actor="网页端",
+                actor=actor,
             )
             if body.get("quality"):
                 q = normalize_platform_quality(self.room.platform, body.get("quality"), default="")
@@ -440,7 +870,8 @@ class MusicTogetherPlugin(Star):
         async def api_radio_start(request: Request):
             body = await request.json()
             mode = str(body.get("mode") or "fm")
-            return await self.room.start_recommend_radio(mode=mode, actor="网页端", replace_queue=True)
+            actor = await self._resolve_web_actor_name()
+            return await self.room.start_recommend_radio(mode=mode, actor=actor, replace_queue=True)
 
         @app.post("/api/radio/append")
         async def api_radio_append():
@@ -451,7 +882,14 @@ class MusicTogetherPlugin(Star):
         @app.post("/api/like")
         async def api_like(request: Request):
             body = await request.json()
-            return await self.room.client.like_song(str(body.get("song_id") or ""), like=bool(body.get("like", True)))
+            actor = await self._resolve_web_actor_name()
+            raw_like = body.get("like")
+            like_val = None if raw_like is None else bool(raw_like)
+            return await self.room.set_track_like(
+                str(body.get("song_id") or ""),
+                like=like_val,
+                actor=actor,
+            )
 
         # ---- 双平台扫码 / Cookie 登录 ----
 
@@ -613,16 +1051,17 @@ class MusicTogetherPlugin(Star):
     async def on_llm_request_inject_music_status(
         self, event: AstrMessageEvent, req: ProviderRequest
     ) -> None:
+        is_private = True
+        try:
+            is_private = bool(event.is_private_chat())
+        except Exception:
+            is_private = True
+        if is_private:
+            self._capture_user_nickname_from_event(event)
         if not bool(self.config.get("auto_inject_context", True)):
             return
-        if bool(self.config.get("private_chat_only_inject", True)):
-            is_private = True
-            try:
-                is_private = bool(event.is_private_chat())
-            except Exception:
-                is_private = True
-            if not is_private:
-                return
+        if bool(self.config.get("private_chat_only_inject", True)) and not is_private:
+            return
 
         block = self.room.build_llm_context_block(
             inject_when_paused=bool(self.config.get("inject_when_paused", True))
@@ -669,6 +1108,17 @@ class MusicTogetherPlugin(Star):
         lines.append(f"实时进度：{snap['position_text']} / {snap['duration_text']}（song_id={track['id']}）")
         if snap.get("last_action_note"):
             lines.append(f"最近操作：{snap['last_action_note']}")
+
+        recent_logs = self.room.get_action_logs(
+            within_minutes=self.room.bot_visible_log_minutes,
+            limit=self.room.bot_visible_log_max_items,
+        )
+        if recent_logs:
+            lines.append(f"近期操作记录（最近 {self.room.bot_visible_log_minutes} 分钟）：")
+            for row in recent_logs:
+                t_str = row.get("time_text") or ""
+                p_str = f"[{row.get('platform_label')}] " if row.get("platform_label") else ""
+                lines.append(f"- [{t_str}] {p_str}{row.get('summary') or ''}")
 
         lyric_win = snap.get("lyric_window") or {}
         if include_full_lyrics:
@@ -743,10 +1193,11 @@ class MusicTogetherPlugin(Star):
             mode(string): 播放方式：now（立即切到这首播放，默认）/ next（插播到下一首）/ append（加入队列末尾）
             platform(string): 可选平台：netease（网易云）/ qq（QQ音乐）；留空使用当前平台
         """
+        actor = self._resolve_bot_actor_name(event)
         if str(platform or "").strip():
             target_p = normalize_platform(platform, default="")
             if target_p and target_p != self.room.platform:
-                await self.room.switch_platform(target_p, actor="AI助手")
+                await self.room.switch_platform(target_p, actor=actor)
                 self._persist_updates({"default_platform": target_p})
 
         track: dict[str, Any] | None = None
@@ -762,13 +1213,13 @@ class MusicTogetherPlugin(Star):
 
         mode_norm = str(mode or "now").strip().lower()
         if mode_norm in ("next", "append"):
-            res = await self.room.enqueue_tracks([track], play_next=(mode_norm == "next"), actor="AI助手")
+            res = await self.room.enqueue_tracks([track], play_next=(mode_norm == "next"), actor=actor)
             if res.get("auto_started"):
                 return f"已在{self.room.platform_label}点播《{track['name']}》 - {track['artist']}（song_id={track['id']}），网页端已同步开始播放。"
             pos_desc = "下一首插播" if mode_norm == "next" else "队列末尾"
             return f"已把《{track['name']}》 - {track['artist']} 加入{self.room.platform_label}{pos_desc}（当前队列共 {res.get('queue_len')} 首）。"
 
-        res = await self.room.play_track(track, actor="AI助手")
+        res = await self.room.play_track(track, actor=actor)
         if not res.get("ok"):
             return f"切歌失败：{res.get('error')}"
         return (
@@ -791,29 +1242,30 @@ class MusicTogetherPlugin(Star):
         """
         act = str(action or "").strip().lower()
         val = str(value or "").strip().lower()
+        actor = self._resolve_bot_actor_name(event)
 
         if act == "platform":
-            res = await self.room.switch_platform(val, actor="AI助手")
+            res = await self.room.switch_platform(val, actor=actor)
             if not res.get("ok"):
                 return str(res.get("error") or "切换平台失败")
             self._persist_updates({"default_platform": res["platform"]})
             return f"已切换到 {res['platform_label']}，并设为下次打开时的默认平台。"
         if act == "play":
-            res = await self.room.set_playing(True, actor="AI助手")
+            res = await self.room.set_playing(True, actor=actor)
             cur = self.room.current_track
             return f"已继续播放《{cur['name']}》 - {cur['artist']}。" if res.get("ok") and cur else f"操作失败：{res.get('error')}"
         if act == "pause":
-            await self.room.set_playing(False, actor="AI助手")
+            await self.room.set_playing(False, actor=actor)
             return "已暂停播放，网页端已同步暂停。"
         if act == "next":
-            res = await self.room.next_track(actor="AI助手")
+            res = await self.room.next_track(actor=actor)
             cur = self.room.current_track
             if not res.get("ok") or not cur:
                 return f"切下一首失败：{res.get('error')}"
             extra = f"（顺便自动补入了 {res['appended_recommend']} 首推荐歌曲）" if res.get("appended_recommend") else ""
             return f"已切到下一首：《{cur['name']}》 - {cur['artist']}{extra}。"
         if act == "prev":
-            res = await self.room.prev_track(actor="AI助手")
+            res = await self.room.prev_track(actor=actor)
             cur = self.room.current_track
             return f"已切回上一首：《{cur['name']}》 - {cur['artist']}。" if res.get("ok") and cur else f"切上一首失败：{res.get('error')}"
         if act == "play_index":
@@ -821,7 +1273,7 @@ class MusicTogetherPlugin(Star):
                 idx = int(val)
             except ValueError:
                 return "play_index 需要传入数字索引（从 0 开始）。"
-            res = await self.room.play_index(idx, actor="AI助手")
+            res = await self.room.play_index(idx, actor=actor)
             cur = self.room.current_track
             return f"已切到队列第 {idx + 1} 首：《{cur['name']}》 - {cur['artist']}。" if res.get("ok") and cur else f"切换失败：{res.get('error')}"
         if act == "seek":
@@ -834,7 +1286,7 @@ class MusicTogetherPlugin(Star):
                     sec = float(val)
             except ValueError:
                 return "seek 参数格式应为秒数（如 90）或 mm:ss（如 01:30）。"
-            res = await self.room.seek(sec, actor="AI助手")
+            res = await self.room.seek(sec, actor=actor)
             return f"已将进度调整到 {format_mmss(res.get('position_sec', sec))}。"
         if act == "quality":
             q = normalize_platform_quality(self.room.platform, val, default="")
@@ -842,7 +1294,7 @@ class MusicTogetherPlugin(Star):
                 if self.room.platform == "qq":
                     return "QQ音乐音质支持：master（臻品母带）、atmos_2（臻品全景声）、hires（Hi-Res）、lossless（SQ无损）、exhigh（HQ高品质）、higher（标准音质）、standard（流畅音质）。"
                 return "网易云音质支持：jymaster（超清母带）、sky（沉浸环绕声）、jyeffect（高清环绕声）、hires（Hi-Res）、lossless（SQ无损）、exhigh（极高）、higher（较高）、standard（标准）。"
-            res = await self.room.set_modes(quality=q, actor="AI助手")
+            res = await self.room.set_modes(quality=q, actor=actor)
             self._persist_updates({"default_quality": q})
             meta = res.get("stream_meta") or {}
             actual = meta.get("level_label") or get_quality_label(self.room.platform, str(meta.get("level") or ""))
@@ -851,21 +1303,21 @@ class MusicTogetherPlugin(Star):
         if act == "play_mode":
             if val not in ("sequence", "repeat_one", "shuffle"):
                 return "play_mode 仅支持 sequence（顺序）、repeat_one（单曲循环）、shuffle（随机）。"
-            await self.room.set_modes(play_mode=val, actor="AI助手")
+            await self.room.set_modes(play_mode=val, actor=actor)
             return f"播放模式已切换为 {val}。"
         if act == "auto_recommend":
             flag = val in ("1", "true", "on", "yes", "开启", "开")
-            await self.room.set_modes(auto_recommend=flag, actor="AI助手")
+            await self.room.set_modes(auto_recommend=flag, actor=actor)
             return f"队列播完自动推荐续播已{'开启' if flag else '关闭'}。"
         if act == "remove":
             try:
                 idx = int(val)
             except ValueError:
                 return "remove 需要传入数字索引（从 0 开始）。"
-            res = await self.room.remove_from_queue(idx, actor="AI助手")
+            res = await self.room.remove_from_queue(idx, actor=actor)
             return f"已从队列移除《{res['removed']['name']}》。" if res.get("ok") else f"移除失败：{res.get('error')}"
         if act == "clear_queue":
-            await self.room.clear_queue(keep_current=True, actor="AI助手")
+            await self.room.clear_queue(keep_current=True, actor=actor)
             return "已保留当前曲目并清空队列里的其余歌曲。"
         return f"不支持的操作类型: {action}"
 
@@ -883,9 +1335,10 @@ class MusicTogetherPlugin(Star):
             playlist_id(string): action=play_playlist 时传入歌单 ID
         """
         act = str(action or "fm").strip().lower()
+        actor = self._resolve_bot_actor_name(event)
         plat_label = self.room.platform_label
         if act in ("fm", "daily", "simi"):
-            res = await self.room.start_recommend_radio(mode=act, actor="AI助手", replace_queue=True)
+            res = await self.room.start_recommend_radio(mode=act, actor=actor, replace_queue=True)
             if not res.get("ok"):
                 return f"开启推荐失败：{res.get('error')}"
             cur = self.room.current_track or {}
@@ -901,7 +1354,7 @@ class MusicTogetherPlugin(Star):
         if act == "append":
             seed = str((self.room.current_track or {}).get("id") or "")
             rec = await self.room._fetch_auto_recommend_batch(seed_song_id=seed, limit=6)
-            res = await self.room.enqueue_tracks(rec, play_next=False, actor="AI助手")
+            res = await self.room.enqueue_tracks(rec, play_next=False, actor=actor)
             names = "、".join(f"《{t['name']}》" for t in rec[:6])
             return f"已往{plat_label}队列补入 {res.get('added', 0)} 首推荐歌曲：{names}。"
         if act == "list_playlists":
@@ -920,7 +1373,7 @@ class MusicTogetherPlugin(Star):
             pid = str(playlist_id or "").strip()
             if not pid.isdigit():
                 return "请先通过 list_playlists 获取有效的数字 playlist_id。"
-            res = await self.room.play_playlist_all(pid, actor="AI助手")
+            res = await self.room.play_playlist_all(pid, actor=actor)
             if not res.get("ok"):
                 return f"歌单 {pid} 播放失败：{res.get('error') or '没有读取到可播放歌曲'}"
             pl = res.get("playlist") or {}
@@ -1006,8 +1459,14 @@ class MusicTogetherPlugin(Star):
                     updates["auth_password"] = ""
                 elif raw_pwd != "":
                     updates["auth_password"] = raw_pwd
+            pref_updates = self._apply_preference_payload(payload)
+            if pref_updates:
+                updates.update(pref_updates)
             if updates:
                 self._persist_updates(updates)
+            if "web_actor_qq" in updates or "web_actor_name_override" in updates:
+                await self._resolve_web_actor_name(force_qq_lookup=("web_actor_qq" in updates))
+                await self.room.broadcast_state(event_type="state")
             if need_restart:
                 self._server_task = asyncio.create_task(self._start_server())
             return json_response({"ok": True, "restarted": need_restart, "settings": self._get_public_settings()})
@@ -1024,6 +1483,36 @@ class MusicTogetherPlugin(Star):
             self._init_task = asyncio.create_task(self._startup_refresh())
         if self._cookie_sync_task is None or self._cookie_sync_task.done():
             self._cookie_sync_task = asyncio.create_task(self._cookie_sync_loop())
+        if self._auto_advance_task is None or self._auto_advance_task.done():
+            self._auto_advance_task = asyncio.create_task(self._auto_advance_loop())
+
+    async def _auto_advance_loop(self):
+        """后台兜底自动切歌守护：防止浏览器后台节流、锁屏或网络抖动漏掉 audio.ended 事件。"""
+        while True:
+            try:
+                await asyncio.sleep(2.0)
+                if not self.room.is_playing:
+                    continue
+                cur = self.room.current_track
+                if not cur:
+                    continue
+                dur = self.room.effective_duration_sec()
+                if dur <= 2.0:
+                    continue
+                # 给前端正常 ended 留 2.2 秒余量，超过总时长仍未切换则服务端自动推进到下一首
+                raw_elapsed = float(self.room.position_sec or 0.0) + max(
+                    0.0, time.time() - float(self.room.position_updated_at or time.time())
+                )
+                if raw_elapsed >= dur + 2.2:
+                    await self.room.next_track(
+                        actor="自动连播",
+                        ended_naturally=True,
+                        expected_song_id=str(cur.get("id") or ""),
+                    )
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                logger.debug(f"[MusicTogether] 后台自动切歌守护异常: {exc}")
 
     async def _cookie_sync_loop(self):
         """后台定期轮询链接解析插件配置变化，自动同步刷新后的保活 Cookie。"""
@@ -1052,6 +1541,7 @@ class MusicTogetherPlugin(Star):
         await asyncio.sleep(1.0)
         try:
             await self.room.refresh_all_accounts()
+            await self._resolve_web_actor_name(force_qq_lookup=bool(str(self.config.get("web_actor_qq", "") or "").strip()))
             if self.room.current_track:
                 await self.room._prepare_current_track_assets()
         except Exception as exc:
@@ -1099,6 +1589,8 @@ class MusicTogetherPlugin(Star):
 
     async def terminate(self):
         global _ACTIVE_SERVER, _ACTIVE_SERVER_TASK
+        if self._auto_advance_task and not self._auto_advance_task.done():
+            self._auto_advance_task.cancel()
         if self._cookie_sync_task and not self._cookie_sync_task.done():
             self._cookie_sync_task.cancel()
         if self._init_task and not self._init_task.done():

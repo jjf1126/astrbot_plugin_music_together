@@ -742,6 +742,30 @@ class NeteaseClient:
             )
         return out
 
+    async def get_liked_song_ids(self, user_id: str) -> set[str]:
+        """获取当前网易云账号的“我喜欢的音乐”曲目 ID 集合。"""
+        uid = str(user_id or "").strip()
+        if not self.has_login_cookie or not uid.isdigit():
+            return set()
+        try:
+            res, _ = await self.weapi_post("song/like/get", {"uid": int(uid)})
+            ids = res.get("ids") or []
+            if ids:
+                return {str(x) for x in ids if x is not None}
+        except Exception:
+            pass
+        # 回退：从用户歌单中定位 specialType=5 的“我喜欢的音乐”歌单
+        try:
+            pls = await self.get_user_playlists(uid, limit=20)
+            like_pl = next((p for p in pls if int(p.get("special_type") or 0) == 5), None)
+            if like_pl and like_pl.get("id"):
+                ov = await self.get_playlist_overview(str(like_pl["id"]))
+                tids = ov.get("track_ids") or []
+                return {str(x) for x in tids if x}
+        except Exception:
+            pass
+        return set()
+
     async def like_song(self, song_id: str, like: bool = True) -> dict[str, Any]:
         sid = str(song_id or "").strip()
         if not self.has_login_cookie or not sid.isdigit():

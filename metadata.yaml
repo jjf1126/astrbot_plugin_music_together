@@ -1,6 +1,6 @@
 name: astrbot_plugin_music_together
 display_name: 一起听歌 · 网易云 / QQ音乐双平台工作台 (Music Together)
-author: jjf1126
+author: Alkaid
 description: 网易云音乐与 QQ 音乐双平台一起听独立网页与 AstrBot 同步插件：自由切换并记住上次使用的平台、精美移动端/桌面端播放器、双平台独立扫码/Cookie 登录、搜歌选歌、实时滚动歌词、每日推荐/私人漫游/猜你喜欢与自动相似推荐续播，并将当前平台、播放状态与歌词实时注入对话，支持 AI 查进度、切平台、搜歌、选歌、切歌与管理播放列表。
 version: 1.2.0
 repo: https://github.com/jjf1126/astrbot_plugin_music_together
@@ -8,5 +8,5 @@ views:
   - name: console
     target: plugin_page
     title: 一起听歌设置台
-    description: 查看听歌网页入口、双平台登录状态、默认平台、按平台音质、保活同步、外层访问锁、端口及上下文注入配置
+    description: 查看听歌网页入口、网易云登录状态、外层访问锁、端口及上下文注入配置
     version: 1

@@ -5,6 +5,7 @@ import asyncio
 import json
 import random
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -127,11 +128,41 @@ def format_mmss(sec: float) -> str:
     return f"{m:02d}:{r:02d}"
 
 
+def format_log_time(ts: float) -> str:
+    try:
+        return datetime.fromtimestamp(float(ts)).strftime("%H:%M:%S")
+    except Exception:
+        return "--:--:--"
+
+
+def format_log_datetime(ts: float) -> str:
+    try:
+        return datetime.fromtimestamp(float(ts)).strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return ""
+
+
+class _SafeFormatDict(dict):
+    def __missing__(self, key: str) -> str:
+        return "{" + key + "}"
+
+
+DEFAULT_CONTEXT_PROMPT_TEMPLATE = """<music_together_live_status>
+当前一起听歌状态：{status_label}（平台：{platform_label} ｜ 网页在线端：{online_clients}）
+当前曲目：《{track_name}》 - {track_artist}{track_album_part}
+当前播放进度：{position} / {duration}（曲目ID：{track_id}）
+播放设置：自动推荐续播{auto_recommend_text} ｜ 模式：{play_mode} ｜ 队列共 {queue_total} 首
+最近操作：{last_action}
+{recent_actions_block}{upcoming_block}{lyrics_block}提示：你可以自然聊聊正在听的歌与当前唱到的歌词；如需切换平台(网易云/QQ音乐)、查完整歌词/歌单/搜歌/点歌/切歌/暂停或开启推荐漫游，请直接调用 music_together_* 工具。
+</music_together_live_status>"""
+
+
 class MusicRoomService:
     """管理共享播放器状态、多平台独立队列与账号态、自动推荐续播、歌词同步与 WebSocket 广播。"""
 
     MAX_QUEUE_SIZE = 10000
     SNAPSHOT_QUEUE_WINDOW = 120
+    MAX_ACTION_LOG_ITEMS = 500
 
     def __init__(
         self,
@@ -141,6 +172,12 @@ class MusicRoomService:
         auto_recommend_enabled: bool = True,
         import_cookie_from_link_parser: bool = True,
         default_platform: str = "netease",
+        action_log_retention_minutes: int = 1440,
+        bot_visible_log_minutes: int = 30,
+        bot_visible_log_max_items: int = 10,
+        lyric_context_before: int = 2,
+        lyric_context_after: int = 2,
+        custom_context_prompt: str = "",
     ) -> None:
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -150,6 +187,17 @@ class MusicRoomService:
         }
         self.auth_file = self.auth_files["netease"]
         self.state_file = self.data_dir / "room_state.json"
+        self.action_log_file = self.data_dir / "action_logs.json"
+
+        self.action_log_retention_minutes: int = max(0, int(action_log_retention_minutes or 0))
+        self.bot_visible_log_minutes: int = max(0, int(bot_visible_log_minutes or 0))
+        self.bot_visible_log_max_items: int = max(1, min(50, int(bot_visible_log_max_items or 10)))
+        self.lyric_context_before: int = max(0, min(30, int(lyric_context_before if lyric_context_before is not None else 2)))
+        self.lyric_context_after: int = max(0, min(30, int(lyric_context_after if lyric_context_after is not None else 2)))
+        self.custom_context_prompt: str = str(custom_context_prompt or "")
+        self.action_logs: list[dict[str, Any]] = []
+        self._last_natural_end_key: str = ""
+        self._last_natural_end_at: float = 0.0
 
         self.import_cookie_from_link_parser: bool = bool(import_cookie_from_link_parser)
         self._link_parser_cfg_path: Path = (
@@ -178,6 +226,14 @@ class MusicRoomService:
             "netease": False,
             "qq": False,
         }
+        self.liked_ids_map: dict[str, set[str]] = {
+            "netease": set(),
+            "qq": set(),
+        }
+        self._liked_ids_synced_at: dict[str, float] = {
+            "netease": 0.0,
+            "qq": 0.0,
+        }
 
         # 按平台独立维护的队列与历史状态（切换平台时自动保存与恢复）
         self._platform_states: dict[str, dict[str, Any]] = {
@@ -200,7 +256,10 @@ class MusicRoomService:
         self.position_updated_at: float = time.time()
         self.play_mode: str = "sequence"  # sequence | repeat_one | shuffle
         self.auto_recommend: bool = bool(auto_recommend_enabled)
-        self.recommend_source: str = "auto"  # auto(相似+漫游) | fm(私人漫游/猜你喜欢) | daily(每日推荐)
+        self.recommend_source: str = "auto"  # auto(相似+漫游) | simi(相似漫游) | fm(私人漫游/猜你喜欢) | daily(每日推荐)
+        self.simi_seed_track: dict[str, str] | None = None
+        self.web_actor_name: str = ""
+        self.web_actor_source: str = "default"
         self.last_action_by: str = ""
         self.last_action_note: str = ""
         self.last_activity_at: float = 0.0
@@ -215,6 +274,167 @@ class MusicRoomService:
 
         self._load_all_auth(import_from_link_parser=import_cookie_from_link_parser)
         self._load_state()
+        self._load_action_logs()
+
+    # ================= 操作日志记录与清理 =================
+
+    def update_runtime_preferences(
+        self,
+        *,
+        action_log_retention_minutes: int | None = None,
+        bot_visible_log_minutes: int | None = None,
+        bot_visible_log_max_items: int | None = None,
+        lyric_context_before: int | None = None,
+        lyric_context_after: int | None = None,
+        custom_context_prompt: str | None = None,
+    ) -> dict[str, Any]:
+        pruned = False
+        if action_log_retention_minutes is not None:
+            self.action_log_retention_minutes = max(0, min(525600, int(action_log_retention_minutes)))
+            pruned = True
+        if bot_visible_log_minutes is not None:
+            self.bot_visible_log_minutes = max(0, min(525600, int(bot_visible_log_minutes)))
+        if bot_visible_log_max_items is not None:
+            self.bot_visible_log_max_items = max(1, min(50, int(bot_visible_log_max_items)))
+        if lyric_context_before is not None:
+            self.lyric_context_before = max(0, min(30, int(lyric_context_before)))
+        if lyric_context_after is not None:
+            self.lyric_context_after = max(0, min(30, int(lyric_context_after)))
+        if custom_context_prompt is not None:
+            self.custom_context_prompt = str(custom_context_prompt)
+        if pruned:
+            self._prune_action_logs()
+            self._save_action_logs()
+        return self.get_runtime_preferences()
+
+    def get_runtime_preferences(self) -> dict[str, Any]:
+        return {
+            "action_log_retention_minutes": self.action_log_retention_minutes,
+            "bot_visible_log_minutes": self.bot_visible_log_minutes,
+            "bot_visible_log_max_items": self.bot_visible_log_max_items,
+            "lyric_context_before": self.lyric_context_before,
+            "lyric_context_after": self.lyric_context_after,
+            "custom_context_prompt": self.custom_context_prompt,
+            "default_context_prompt": DEFAULT_CONTEXT_PROMPT_TEMPLATE,
+        }
+
+    def _load_action_logs(self) -> None:
+        if not self.action_log_file.exists():
+            self.action_logs = []
+            return
+        try:
+            raw = json.loads(self.action_log_file.read_text(encoding="utf-8"))
+            items = raw.get("logs") if isinstance(raw, dict) else raw
+            if not isinstance(items, list):
+                self.action_logs = []
+                return
+            normalized: list[dict[str, Any]] = []
+            for row in items:
+                if not isinstance(row, dict):
+                    continue
+                ts = float(row.get("ts") or 0.0)
+                if ts <= 0:
+                    continue
+                normalized.append(
+                    {
+                        "id": str(row.get("id") or f"{int(ts * 1000)}"),
+                        "ts": ts,
+                        "time_text": str(row.get("time_text") or format_log_time(ts)),
+                        "datetime_text": str(row.get("datetime_text") or format_log_datetime(ts)),
+                        "actor": str(row.get("actor") or "未知"),
+                        "action": str(row.get("action") or "action"),
+                        "summary": str(row.get("summary") or ""),
+                        "platform": str(row.get("platform") or self.platform),
+                        "platform_label": str(
+                            row.get("platform_label") or PLATFORM_LABELS.get(str(row.get("platform") or self.platform), "")
+                        ),
+                        "track_id": str(row.get("track_id") or ""),
+                        "track_name": str(row.get("track_name") or ""),
+                    }
+                )
+            normalized.sort(key=lambda x: float(x.get("ts") or 0.0), reverse=True)
+            self.action_logs = normalized[: self.MAX_ACTION_LOG_ITEMS]
+            if self._prune_action_logs():
+                self._save_action_logs()
+        except Exception as exc:
+            logger.debug(f"[MusicTogether] 读取操作日志失败: {exc}")
+            self.action_logs = []
+
+    def _save_action_logs(self) -> None:
+        try:
+            payload = {
+                "retention_minutes": self.action_log_retention_minutes,
+                "updated_at": time.time(),
+                "logs": self.action_logs[: self.MAX_ACTION_LOG_ITEMS],
+            }
+            self.action_log_file.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception as exc:
+            logger.debug(f"[MusicTogether] 保存操作日志失败: {exc}")
+
+    def _prune_action_logs(self, *, now: float | None = None) -> bool:
+        cur_now = float(now if now is not None else time.time())
+        before_len = len(self.action_logs)
+        if self.action_log_retention_minutes > 0:
+            cutoff = cur_now - self.action_log_retention_minutes * 60.0
+            self.action_logs = [row for row in self.action_logs if float(row.get("ts") or 0.0) >= cutoff]
+        if len(self.action_logs) > self.MAX_ACTION_LOG_ITEMS:
+            self.action_logs = self.action_logs[: self.MAX_ACTION_LOG_ITEMS]
+        return len(self.action_logs) != before_len
+
+    def _record_action_log(
+        self,
+        *,
+        actor: str,
+        action: str,
+        summary: str,
+        track: dict[str, Any] | None = None,
+        platform: str | None = None,
+    ) -> dict[str, Any]:
+        now = time.time()
+        plat = normalize_platform(platform, default=self.platform) if platform else self.platform
+        trk = track if isinstance(track, dict) else self.current_track
+        entry = {
+            "id": f"{int(now * 1000)}_{random.randint(100, 999)}",
+            "ts": round(now, 3),
+            "time_text": format_log_time(now),
+            "datetime_text": format_log_datetime(now),
+            "actor": str(actor or "未知").strip() or "未知",
+            "action": str(action or "action").strip() or "action",
+            "summary": str(summary or "").strip(),
+            "platform": plat,
+            "platform_label": PLATFORM_LABELS.get(plat, plat),
+            "track_id": str((trk or {}).get("id") or ""),
+            "track_name": str((trk or {}).get("name") or ""),
+        }
+        self.action_logs.insert(0, entry)
+        self._prune_action_logs(now=now)
+        self._save_action_logs()
+        return entry
+
+    def get_action_logs(
+        self,
+        *,
+        within_minutes: int | None = None,
+        limit: int = 80,
+    ) -> list[dict[str, Any]]:
+        now = time.time()
+        if self._prune_action_logs(now=now):
+            self._save_action_logs()
+        items = self.action_logs
+        if within_minutes is not None:
+            mins = max(0, int(within_minutes))
+            if mins == 0:
+                return []
+            cutoff = now - mins * 60.0
+            items = [row for row in items if float(row.get("ts") or 0.0) >= cutoff]
+        lim = max(1, min(self.MAX_ACTION_LOG_ITEMS, int(limit or 80)))
+        return [dict(row) for row in items[:lim]]
+
+    def clear_action_logs(self) -> int:
+        cnt = len(self.action_logs)
+        self.action_logs = []
+        self._save_action_logs()
+        return cnt
 
     # ================= 当前平台便捷属性 =================
 
@@ -503,6 +723,18 @@ class MusicRoomService:
             if "auto_recommend" in data:
                 self.auto_recommend = bool(data["auto_recommend"])
             self.recommend_source = str(data.get("recommend_source") or "auto")
+            raw_seed = data.get("simi_seed_track")
+            if isinstance(raw_seed, dict) and raw_seed.get("id"):
+                self.simi_seed_track = {
+                    "id": str(raw_seed.get("id") or ""),
+                    "name": str(raw_seed.get("name") or ""),
+                    "artist": str(raw_seed.get("artist") or ""),
+                    "platform": str(raw_seed.get("platform") or self.platform),
+                }
+            saved_web_actor = str(data.get("web_actor_name") or "").strip()
+            if saved_web_actor:
+                self.web_actor_name = saved_web_actor
+                self.web_actor_source = str(data.get("web_actor_source") or "cached")
             raw_pq = data.get("platform_qualities")
             if isinstance(raw_pq, dict):
                 for p in SUPPORTED_PLATFORMS:
@@ -530,6 +762,9 @@ class MusicRoomService:
                 "play_mode": self.play_mode,
                 "auto_recommend": self.auto_recommend,
                 "recommend_source": self.recommend_source,
+                "simi_seed_track": self.simi_seed_track,
+                "web_actor_name": self.web_actor_name,
+                "web_actor_source": self.web_actor_source,
                 "quality": self.default_quality,
                 "platform_qualities": dict(self.platform_qualities),
                 "history": self.history[:60],
@@ -570,6 +805,12 @@ class MusicRoomService:
             self.last_activity_at = time.time()
             self.last_action_by = actor
             self.last_action_note = f"{actor}切换到了 {self.platform_label}"
+            self._record_action_log(
+                actor=actor,
+                action="switch_platform",
+                summary=self.last_action_note,
+                platform=self.platform,
+            )
 
             if self.current_track:
                 await self._prepare_current_track_assets()
@@ -652,6 +893,128 @@ class MusicRoomService:
                 "items": items,
             }
 
+    def set_web_actor_name(self, name: str, *, source: str = "session") -> bool:
+        clean = str(name or "").strip()
+        if not clean:
+            return False
+        changed = (clean != self.web_actor_name) or (source != self.web_actor_source)
+        self.web_actor_name = clean
+        self.web_actor_source = source
+        if changed:
+            self._save_state()
+        return changed
+
+    def get_web_actor_name(self, fallback: str = "网页端") -> str:
+        name = str(self.web_actor_name or "").strip()
+        return name or fallback
+
+    def _track_like_keys(self, track: dict[str, Any] | None) -> set[str]:
+        if not isinstance(track, dict):
+            return set()
+        keys: set[str] = set()
+        for k in ("id", "song_mid", "song_id"):
+            val = str(track.get(k) or "").strip()
+            if val:
+                keys.add(val)
+        return keys
+
+    def is_track_liked(self, track: dict[str, Any] | None = None, *, platform: str | None = None) -> bool:
+        plat = normalize_platform(platform, default=self.platform) if platform else self.platform
+        target = track if track is not None else self.current_track
+        keys = self._track_like_keys(target)
+        if not keys:
+            return False
+        liked_set = self.liked_ids_map.get(plat) or set()
+        return bool(keys & liked_set)
+
+    async def refresh_liked_ids(self, *, platform: str | None = None, force: bool = False) -> set[str]:
+        plat = normalize_platform(platform, default=self.platform) if platform else self.platform
+        if not self.logged_in_map.get(plat):
+            self.liked_ids_map[plat] = set()
+            self._liked_ids_synced_at[plat] = 0.0
+            return set()
+        now = time.time()
+        if not force and self._liked_ids_synced_at.get(plat, 0.0) and (now - self._liked_ids_synced_at[plat]) < 300:
+            return self.liked_ids_map.get(plat) or set()
+        prof = self.profiles.get(plat) or {}
+        uid = str(prof.get("user_id") or "").strip()
+        client = self.clients.get(plat)
+        getter = getattr(client, "get_liked_song_ids", None)
+        if not callable(getter):
+            return self.liked_ids_map.get(plat) or set()
+        try:
+            ids = await getter(uid)
+            if isinstance(ids, (set, list, tuple)):
+                self.liked_ids_map[plat] = {str(x).strip() for x in ids if str(x or "").strip()}
+                self._liked_ids_synced_at[plat] = now
+        except Exception as exc:
+            logger.debug(f"[MusicTogether] 刷新 {plat} 红心歌单失败: {exc}")
+        return self.liked_ids_map.get(plat) or set()
+
+    async def set_track_like(
+        self,
+        song_id: str,
+        *,
+        like: bool | None = None,
+        actor: str = "网页端",
+    ) -> dict[str, Any]:
+        """收藏或取消收藏歌曲，同步更新本地红心集合、操作日志与网页实时状态。"""
+        plat = self.platform
+        sid = str(song_id or "").strip()
+        track: dict[str, Any] | None = None
+        if self.current_track and str(self.current_track.get("id") or "") == sid:
+            track = self.current_track
+        else:
+            for item in self.queue:
+                if str(item.get("id") or "") == sid:
+                    track = item
+                    break
+        keys = self._track_like_keys(track)
+        if sid:
+            keys.add(sid)
+
+        if like is None:
+            target_like = not bool(keys & (self.liked_ids_map.get(plat) or set()))
+        else:
+            target_like = bool(like)
+
+        res = await self.client.like_song(sid, like=target_like)
+        if not res.get("ok"):
+            return res
+
+        async with self._lock:
+            liked_set = self.liked_ids_map.setdefault(plat, set())
+            if target_like:
+                liked_set.update(keys)
+            else:
+                liked_set.difference_update(keys)
+            self._liked_ids_synced_at[plat] = time.time()
+            tname = str((track or {}).get("name") or "").strip()
+            self.last_activity_at = time.time()
+            self.last_action_by = actor
+            if tname:
+                self.last_action_note = f"{actor}{'红心收藏了' if target_like else '取消红心了'}《{tname}》"
+            else:
+                self.last_action_note = f"{actor}{'点了红心' if target_like else '取消了红心'}"
+            self._record_action_log(
+                actor=actor,
+                action="like" if target_like else "unlike",
+                summary=self.last_action_note,
+                track=track,
+            )
+
+        await self.broadcast_state(
+            event_type="like_change",
+            extra={"song_id": sid, "liked": target_like, "actor": actor},
+        )
+        return {
+            **res,
+            "ok": True,
+            "song_id": sid,
+            "liked": target_like,
+            "current_track_liked": self.is_track_liked(),
+        }
+
     # ================= 登录状态刷新 =================
 
     async def refresh_account(self, *, platform: str | None = None, source: str | None = None) -> dict[str, Any]:
@@ -661,6 +1024,11 @@ class MusicRoomService:
         self.profiles[plat] = status.get("profile") if self.logged_in_map[plat] else None
         keep_ts = self._auth_updated_at.get(plat) or time.time()
         self.save_auth(plat, source=source or self._auth_source.get(plat) or "local", updated_at=keep_ts if source is None else time.time())
+        if self.logged_in_map[plat]:
+            await self.refresh_liked_ids(platform=plat, force=True)
+        else:
+            self.liked_ids_map[plat] = set()
+            self._liked_ids_synced_at[plat] = 0.0
         if plat == self.platform:
             await self.broadcast_state()
         return {"platform": plat, "logged_in": self.logged_in_map[plat], "profile": self.profiles[plat]}
@@ -722,14 +1090,29 @@ class MusicRoomService:
             return float(track["duration_sec"])
         return 0.0
 
-    def get_lyric_window(self, pos_sec: float | None = None, radius: int = 2) -> dict[str, Any]:
+    def get_lyric_window(
+        self,
+        pos_sec: float | None = None,
+        radius: int | None = None,
+        *,
+        before: int | None = None,
+        after: int | None = None,
+    ) -> dict[str, Any]:
         lines = self.current_lyrics.get("lines") or []
+        if before is None:
+            before = self.lyric_context_before if radius is None else int(radius)
+        if after is None:
+            after = self.lyric_context_after if radius is None else int(radius)
+        before = max(0, min(30, int(before)))
+        after = max(0, min(30, int(after)))
         if not lines:
             return {
                 "current_index": -1,
                 "current_line": "",
                 "current_tline": "",
                 "nearby": [],
+                "before": before,
+                "after": after,
                 "instrumental": bool(self.current_lyrics.get("instrumental")),
             }
         pos = self.estimated_position_sec() if pos_sec is None else float(pos_sec)
@@ -741,8 +1124,8 @@ class MusicRoomService:
                 break
         if idx < 0:
             idx = 0
-        start = max(0, idx - radius)
-        end = min(len(lines), idx + radius + 1)
+        start = max(0, idx - before)
+        end = min(len(lines), idx + after + 1)
         nearby = []
         for i in range(start, end):
             row = lines[i]
@@ -761,6 +1144,8 @@ class MusicRoomService:
             "current_line": cur.get("text", ""),
             "current_tline": cur.get("ttext", ""),
             "nearby": nearby,
+            "before": before,
+            "after": after,
             "instrumental": False,
         }
 
@@ -808,6 +1193,7 @@ class MusicRoomService:
             "profile": self.profile,
             "current_index": self.current_index,
             "current_track": track,
+            "current_track_liked": self.is_track_liked(track),
             "is_playing": self.is_playing,
             "position_sec": pos,
             "position_text": format_mmss(pos),
@@ -816,6 +1202,9 @@ class MusicRoomService:
             "play_mode": self.play_mode,
             "auto_recommend": self.auto_recommend,
             "recommend_source": self.recommend_source,
+            "simi_seed_track": self.simi_seed_track,
+            "web_actor_name": self.get_web_actor_name(),
+            "web_actor_source": self.web_actor_source,
             "quality": self.default_quality,
             "quality_label": get_quality_label(self.platform, self.default_quality),
             "platform_qualities": dict(self.platform_qualities),
@@ -829,6 +1218,9 @@ class MusicRoomService:
             "last_action_by": self.last_action_by,
             "last_action_note": self.last_action_note,
             "last_activity_at": self.last_activity_at,
+            "action_logs": self.get_action_logs(limit=40),
+            "action_logs_total": len(self.action_logs),
+            "preferences": self.get_runtime_preferences(),
             "stream_meta": self.current_stream_meta,
             "lyric_window": lyric_win,
             "queue": queue_payload,
@@ -992,6 +1384,12 @@ class MusicRoomService:
             self.last_action_by = actor
             pl_name = str(pl_meta.get("name") or playlist_id)
             self.last_action_note = f"{actor}载入了歌单《{pl_name}》（共 {len(self.queue)} 首）"
+            self._record_action_log(
+                actor=actor,
+                action="play_playlist",
+                summary=self.last_action_note,
+                track=cur_track,
+            )
             await self._prepare_current_track_assets()
             if self.current_track:
                 self._record_history(self.current_track)
@@ -1069,6 +1467,12 @@ class MusicRoomService:
             self.last_activity_at = time.time()
             self.last_action_by = actor
             self.last_action_note = note or f"{actor}点了《{track.get('name')}》"
+            self._record_action_log(
+                actor=actor,
+                action="play_track",
+                summary=self.last_action_note,
+                track=track,
+            )
             self._record_history(track)
             await self._prepare_current_track_assets()
             self._save_state()
@@ -1093,6 +1497,12 @@ class MusicRoomService:
             self.last_activity_at = time.time()
             self.last_action_by = actor
             self.last_action_note = f"{actor}切换到《{track.get('name')}》"
+            self._record_action_log(
+                actor=actor,
+                action="play_index",
+                summary=self.last_action_note,
+                track=track,
+            )
             self._record_history(track)
             await self._prepare_current_track_assets()
             self._save_state()
@@ -1137,7 +1547,21 @@ class MusicRoomService:
             self.last_activity_at = time.time()
             self.last_action_by = actor
             if added:
-                self.last_action_note = f"{actor}加入了 {added} 首歌曲"
+                if added == 1 and tracks:
+                    tname = str((tracks[0] or {}).get("name") or "")
+                    self.last_action_note = (
+                        f"{actor}{'插播了下一首' if play_next else '加入了'}《{tname}》"
+                        if tname
+                        else f"{actor}加入了 1 首歌曲"
+                    )
+                else:
+                    self.last_action_note = f"{actor}加入了 {added} 首歌曲"
+                self._record_action_log(
+                    actor=actor,
+                    action="enqueue",
+                    summary=self.last_action_note,
+                    track=tracks[0] if tracks else None,
+                )
             self._save_state()
 
         await self.broadcast_state(
@@ -1170,6 +1594,12 @@ class MusicRoomService:
                 track_changed = True
             self.last_action_by = actor
             self.last_action_note = f"{actor}移除了《{removed.get('name')}》"
+            self._record_action_log(
+                actor=actor,
+                action="remove_track",
+                summary=self.last_action_note,
+                track=removed,
+            )
             self.last_activity_at = time.time()
             self._queue_version += 1
             self._save_state()
@@ -1190,6 +1620,11 @@ class MusicRoomService:
                 self.current_lyrics = {"song_id": "", "lines": [], "instrumental": False}
             self.last_action_by = actor
             self.last_action_note = f"{actor}整理了播放队列"
+            self._record_action_log(
+                actor=actor,
+                action="clear_queue",
+                summary=self.last_action_note,
+            )
             self.last_activity_at = time.time()
             self._queue_version += 1
             self._save_state()
@@ -1214,7 +1649,16 @@ class MusicRoomService:
             self.position_updated_at = time.time()
             self.last_activity_at = time.time()
             self.last_action_by = actor
-            self.last_action_note = f"{actor}{'继续播放' if playing else '暂停了播放'}"
+            cur_name = str((self.current_track or {}).get("name") or "")
+            if playing:
+                self.last_action_note = f"{actor}继续播放《{cur_name}》" if cur_name else f"{actor}继续播放"
+            else:
+                self.last_action_note = f"{actor}暂停了《{cur_name}》" if cur_name else f"{actor}暂停了播放"
+            self._record_action_log(
+                actor=actor,
+                action="play" if playing else "pause",
+                summary=self.last_action_note,
+            )
             self._save_state()
         await self.broadcast_state(event_type="control", extra={"command": "play" if playing else "pause", "actor": actor})
         return {"ok": True, "is_playing": self.is_playing}
@@ -1230,6 +1674,11 @@ class MusicRoomService:
             self.last_activity_at = time.time()
             self.last_action_by = actor
             self.last_action_note = f"{actor}把进度调到了 {format_mmss(pos)}"
+            self._record_action_log(
+                actor=actor,
+                action="seek",
+                summary=self.last_action_note,
+            )
         await self.broadcast_state(event_type="seek", extra={"position_sec": self.position_sec, "actor": actor})
         return {"ok": True, "position_sec": self.position_sec}
 
@@ -1244,12 +1693,32 @@ class MusicRoomService:
     ) -> dict[str, Any]:
         quality_changed = False
         async with self._lock:
-            if play_mode in ("sequence", "repeat_one", "shuffle"):
+            changed_notes: list[str] = []
+            mode_labels = {"sequence": "列表顺序", "repeat_one": "单曲循环", "shuffle": "随机播放"}
+            if play_mode in ("sequence", "repeat_one", "shuffle") and play_mode != self.play_mode:
                 self.play_mode = play_mode
-            if auto_recommend is not None:
+                changed_notes.append(f"播放模式改为{mode_labels.get(play_mode, play_mode)}")
+            if auto_recommend is not None and bool(auto_recommend) != self.auto_recommend:
                 self.auto_recommend = bool(auto_recommend)
-            if recommend_source in ("auto", "fm", "daily"):
+                changed_notes.append(f"{'开启' if self.auto_recommend else '关闭'}了自动推荐续播")
+            if recommend_source in ("auto", "simi", "fm", "daily") and recommend_source != self.recommend_source:
                 self.recommend_source = recommend_source
+                if recommend_source != "simi":
+                    self.simi_seed_track = None
+                elif self.current_track:
+                    self.simi_seed_track = {
+                        "id": str(self.current_track.get("id") or ""),
+                        "name": str(self.current_track.get("name") or ""),
+                        "artist": str(self.current_track.get("artist") or ""),
+                        "platform": self.platform,
+                    }
+                source_labels = {
+                    "auto": "智能混合推荐",
+                    "simi": "相似漫游",
+                    "fm": "猜你喜欢电台" if self.platform == "qq" else "私人漫游",
+                    "daily": "每日30首" if self.platform == "qq" else "每日推荐",
+                }
+                changed_notes.append(f"推荐模式切换为{source_labels.get(recommend_source, recommend_source)}")
             if quality is not None:
                 norm_q = normalize_platform_quality(self.platform, quality, default="")
                 if norm_q and norm_q != self.default_quality:
@@ -1260,7 +1729,14 @@ class MusicRoomService:
                     self.position_updated_at = time.time()
                     if self.current_track:
                         await self._prepare_current_track_assets()
-                    self.last_action_note = f"{actor}把音质切到了{get_quality_label(self.platform, norm_q)}"
+                    changed_notes.append(f"音质切到了{get_quality_label(self.platform, norm_q)}")
+            if changed_notes:
+                self.last_action_note = f"{actor}把" + "、".join(changed_notes)
+                self._record_action_log(
+                    actor=actor,
+                    action="quality" if quality_changed else "mode",
+                    summary=self.last_action_note,
+                )
             self.last_activity_at = time.time()
             self.last_action_by = actor
             self._save_state()
@@ -1319,6 +1795,31 @@ class MusicRoomService:
             candidates.extend(await self.client.get_personal_fm())
             if len(candidates) < 4:
                 candidates.extend(await self.client.get_personal_fm())
+        elif self.recommend_source == "simi":
+            # 相似漫游持续生效：优先按当前播放歌曲与种子曲目拉取相似歌曲，持续延续相近曲风
+            simi_seeds: list[str] = []
+            if seed_song_id:
+                simi_seeds.append(str(seed_song_id))
+            seed_meta = self.simi_seed_track if isinstance(self.simi_seed_track, dict) else None
+            if (
+                seed_meta
+                and seed_meta.get("id")
+                and str(seed_meta.get("platform") or self.platform) == self.platform
+                and str(seed_meta["id"]) not in simi_seeds
+            ):
+                simi_seeds.append(str(seed_meta["id"]))
+            for sid in simi_seeds:
+                try:
+                    candidates.extend(await self.client.get_similar_songs(sid))
+                except Exception:
+                    pass
+                if len(candidates) >= limit + 4:
+                    break
+            if len(candidates) < 3:
+                try:
+                    candidates.extend(await self.client.get_personal_fm())
+                except Exception:
+                    pass
         else:
             if seed_song_id:
                 try:
@@ -1373,12 +1874,20 @@ class MusicRoomService:
         fm_label = "猜你喜欢电台" if self.platform == "qq" else "私人漫游"
         daily_label = "每日30首" if self.platform == "qq" else "每日推荐"
         label = fm_label
+        simi_seed_info: dict[str, str] | None = None
         if mode == "daily":
             label = daily_label
             tracks = await self.client.get_daily_recommend()
         elif mode == "simi" and self.current_track:
-            label = f"《{self.current_track.get('name')}》相似漫游"
-            tracks = await self.client.get_similar_songs(str(self.current_track.get("id")))
+            cur_t = self.current_track
+            simi_seed_info = {
+                "id": str(cur_t.get("id") or ""),
+                "name": str(cur_t.get("name") or ""),
+                "artist": str(cur_t.get("artist") or ""),
+                "platform": self.platform,
+            }
+            label = f"《{cur_t.get('name')}》相似漫游"
+            tracks = await self.client.get_similar_songs(str(cur_t.get("id")))
             if not tracks:
                 tracks = await self.client.get_personal_fm()
         else:
@@ -1399,10 +1908,20 @@ class MusicRoomService:
 
         async with self._lock:
             self.auto_recommend = True
-            if mode in ("fm", "daily"):
+            if mode == "simi":
+                self.recommend_source = "simi"
+                self.simi_seed_track = simi_seed_info or {
+                    "id": str(tracks[0].get("id") or ""),
+                    "name": str(tracks[0].get("name") or ""),
+                    "artist": str(tracks[0].get("artist") or ""),
+                    "platform": self.platform,
+                }
+            elif mode in ("fm", "daily"):
                 self.recommend_source = mode
+                self.simi_seed_track = None
             else:
                 self.recommend_source = "auto"
+                self.simi_seed_track = None
 
         return await self.play_track(
             tracks[0],
@@ -1412,9 +1931,40 @@ class MusicRoomService:
             extra_tracks=tracks[1:],
         )
 
-    async def next_track(self, *, actor: str = "用户", ended_naturally: bool = False) -> dict[str, Any]:
+    async def next_track(
+        self,
+        *,
+        actor: str = "用户",
+        ended_naturally: bool = False,
+        expected_song_id: str = "",
+    ) -> dict[str, Any]:
         appended_rec = 0
+        replayed_same = False
         async with self._lock:
+            cur_before = self.current_track
+            cur_before_id = str((cur_before or {}).get("id") or "")
+            exp_id = str(expected_song_id or "").strip()
+            now = time.time()
+            if ended_naturally:
+                # 多端同时播完同一首歌时防重入：若已切到别的歌，或在 2.5 秒内刚处理过同一首歌的自然结束，直接返回当前状态
+                if exp_id and cur_before_id and exp_id != cur_before_id:
+                    return {
+                        "ok": True,
+                        "deduped": True,
+                        "appended_recommend": 0,
+                        "state": self.build_snapshot(include_lyrics=False),
+                    }
+                end_key = f"{self.platform}:{cur_before_id}:{self.current_index}"
+                if end_key and end_key == self._last_natural_end_key and (now - self._last_natural_end_at) < 2.5:
+                    return {
+                        "ok": True,
+                        "deduped": True,
+                        "appended_recommend": 0,
+                        "state": self.build_snapshot(include_lyrics=False),
+                    }
+                self._last_natural_end_key = end_key
+                self._last_natural_end_at = now
+
             if not self.queue:
                 if self.auto_recommend:
                     rec = await self._fetch_auto_recommend_batch(limit=8)
@@ -1426,10 +1976,44 @@ class MusicRoomService:
                 if not self.queue:
                     return {"ok": False, "error": "播放列表为空"}
             elif ended_naturally and self.play_mode == "repeat_one":
-                pass
+                replayed_same = True
             elif self.play_mode == "shuffle" and len(self.queue) > 1:
-                choices = [i for i in range(len(self.queue)) if i != self.current_index]
-                self.current_index = random.choice(choices)
+                # 相似漫游 / 自动续播下随机切歌：优先抽本队列里还没听过的歌，全部听过一轮后自动补入新一轮相似/推荐曲
+                recent_set = {str(h.get("id") or "") for h in self.history[: max(len(self.queue), 12)]}
+                unheard = [
+                    i
+                    for i in range(len(self.queue))
+                    if i != self.current_index and str(self.queue[i].get("id") or "") not in recent_set
+                ]
+                if unheard:
+                    self.current_index = random.choice(unheard)
+                elif self.auto_recommend and self.recommend_source in ("simi", "fm"):
+                    seed_id = str((self.current_track or {}).get("id") or "")
+                    rec = await self._fetch_auto_recommend_batch(seed_song_id=seed_id, limit=6)
+                    if rec:
+                        self.queue.extend(rec)
+                        self.queue = self.queue[-self.MAX_QUEUE_SIZE :]
+                        self._queue_version += 1
+                        appended_rec = len(rec)
+                        self.current_index = len(self.queue) - len(rec)
+                    else:
+                        choices = [i for i in range(len(self.queue)) if i != self.current_index]
+                        self.current_index = random.choice(choices)
+                else:
+                    choices = [i for i in range(len(self.queue)) if i != self.current_index]
+                    self.current_index = random.choice(choices)
+            elif len(self.queue) == 1 and self.auto_recommend:
+                seed_id = str((self.current_track or {}).get("id") or "")
+                rec = await self._fetch_auto_recommend_batch(seed_song_id=seed_id, limit=6)
+                if rec:
+                    self.queue.extend(rec)
+                    self.queue = self.queue[-self.MAX_QUEUE_SIZE :]
+                    self._queue_version += 1
+                    appended_rec = len(rec)
+                    self.current_index = len(self.queue) - len(rec)
+                else:
+                    self.current_index = 0
+                    replayed_same = True
             else:
                 next_idx = self.current_index + 1
                 if next_idx >= len(self.queue):
@@ -1452,25 +2036,49 @@ class MusicRoomService:
             if self._is_stub_track(self.queue[self.current_index]):
                 await self._hydrate_queue_indices([self.current_index])
             track = self.queue[self.current_index]
+            if str(track.get("id") or "") == cur_before_id:
+                replayed_same = True
             self.is_playing = True
             self.position_sec = 0.0
             self.duration_sec = float(track.get("duration_sec") or 0.0)
             self.position_updated_at = time.time()
             self.last_activity_at = time.time()
-            self.last_action_by = actor
-            if appended_rec > 0:
+            effective_actor = "自动连播" if ended_naturally else actor
+            self.last_action_by = effective_actor
+            if ended_naturally and replayed_same and self.play_mode == "repeat_one":
+                self.last_action_note = f"单曲循环重播《{track.get('name')}》"
+            elif appended_rec > 0:
                 self.last_action_note = f"已自动续播推荐歌曲《{track.get('name')}》"
+            elif ended_naturally:
+                self.last_action_note = f"播完自动切到下一首《{track.get('name')}》"
             else:
                 self.last_action_note = f"{actor}切到了下一首《{track.get('name')}》"
+            self._record_action_log(
+                actor=effective_actor,
+                action="auto_next" if ended_naturally else "next",
+                summary=self.last_action_note,
+                track=track,
+            )
             self._record_history(track)
             await self._prepare_current_track_assets()
             self._save_state()
 
         await self.broadcast_state(
             event_type="track_change",
-            extra={"command": "next", "actor": actor, "appended_recommend": appended_rec},
+            extra={
+                "command": "next",
+                "actor": effective_actor,
+                "ended_naturally": ended_naturally,
+                "replay": replayed_same,
+                "appended_recommend": appended_rec,
+            },
         )
-        return {"ok": True, "appended_recommend": appended_rec, "state": self.build_snapshot(include_lyrics=False)}
+        return {
+            "ok": True,
+            "appended_recommend": appended_rec,
+            "replay": replayed_same,
+            "state": self.build_snapshot(include_lyrics=False),
+        }
 
     async def prev_track(self, *, actor: str = "用户") -> dict[str, Any]:
         async with self._lock:
@@ -1490,6 +2098,12 @@ class MusicRoomService:
             self.last_activity_at = time.time()
             self.last_action_by = actor
             self.last_action_note = f"{actor}切回了上一首《{track.get('name')}》"
+            self._record_action_log(
+                actor=actor,
+                action="prev",
+                summary=self.last_action_note,
+                track=track,
+            )
             self._record_history(track)
             await self._prepare_current_track_assets()
             self._save_state()
@@ -1513,41 +2127,95 @@ class MusicRoomService:
         pos = self.estimated_position_sec()
         dur = self.effective_duration_sec()
         status_label = "正在播放" if self.is_playing else "已暂停"
-        lyric_win = self.get_lyric_window(pos, radius=2)
+        lyric_win = self.get_lyric_window(
+            pos,
+            before=self.lyric_context_before,
+            after=self.lyric_context_after,
+        )
 
-        lines: list[str] = [
-            "<music_together_live_status>",
-            f"当前一起听歌状态：{status_label}（平台：{self.platform_label} ｜ 网页在线端：{len(self._ws_clients)}）",
-            f"当前曲目：《{track.get('name')}》 - {track.get('artist')}"
-            + (f"（专辑：{track.get('album')}）" if track.get("album") else ""),
-            f"当前播放进度：{format_mmss(pos)} / {format_mmss(dur)}（曲目ID：{track.get('id')}）",
-            f"播放设置：自动推荐续播{'已开启' if self.auto_recommend else '已关闭'} ｜ 模式：{self.play_mode} ｜ 队列共 {len(self.queue)} 首",
-        ]
-        if self.last_action_note:
-            lines.append(f"最近操作：{self.last_action_note}")
+        # 近期操作记录（按 bot_visible_log_minutes 与 bot_visible_log_max_items 过滤）
+        recent_logs = self.get_action_logs(
+            within_minutes=self.bot_visible_log_minutes,
+            limit=self.bot_visible_log_max_items,
+        )
+        recent_actions_lines: list[str] = []
+        for row in recent_logs:
+            t_str = row.get("time_text") or format_log_time(row.get("ts", now))
+            plat_str = row.get("platform_label") or ""
+            plat_prefix = f"[{plat_str}] " if plat_str else ""
+            summary = row.get("summary") or f"{row.get('actor')}执行了{row.get('action')}"
+            recent_actions_lines.append(f"- [{t_str}] {plat_prefix}{summary}")
+        recent_actions_text = "\n".join(recent_actions_lines)
+        recent_actions_block = (
+            f"近期操作记录（最近 {self.bot_visible_log_minutes} 分钟）：\n{recent_actions_text}\n"
+            if recent_actions_lines
+            else ""
+        )
 
         next_tracks = [
             t
             for t in self.queue[self.current_index + 1 : self.current_index + 4]
             if not self._is_stub_track(t)
         ]
-        if next_tracks:
-            upcoming = "、".join(f"《{t.get('name')}》({t.get('artist')})" for t in next_tracks)
-            lines.append(f"接下来待播：{upcoming}")
+        upcoming_text = "、".join(f"《{t.get('name')}》({t.get('artist')})" for t in next_tracks)
+        upcoming_block = f"接下来待播：{upcoming_text}\n" if upcoming_text else ""
 
+        lyrics_text = ""
+        lyrics_block = ""
         if lyric_win.get("instrumental"):
-            lines.append("当前歌词：纯音乐 / 暂无时间轴歌词")
+            lyrics_text = "纯音乐 / 暂无时间轴歌词"
+            lyrics_block = "当前歌词：纯音乐 / 暂无时间轴歌词\n"
         elif lyric_win.get("nearby"):
-            lines.append("当前附近实时歌词：")
+            l_rows: list[str] = []
             for row in lyric_win["nearby"]:
                 marker = "▶ " if row["is_current"] else "  "
                 text = row["text"]
                 if row.get("ttext"):
                     text += f" / {row['ttext']}"
-                lines.append(f"{marker}[{row['time']}] {text}")
+                l_rows.append(f"{marker}[{row['time']}] {text}")
+            lyrics_text = "\n".join(l_rows)
+            lyrics_block = (
+                f"当前附近实时歌词（前 {self.lyric_context_before} 句 / 后 {self.lyric_context_after} 句）：\n"
+                f"{lyrics_text}\n"
+            )
 
-        lines.append(
-            "提示：你可以自然聊聊正在听的歌与当前唱到的歌词；如需切换平台(网易云/QQ音乐)、查完整歌词/歌单/搜歌/点歌/切歌/暂停或开启推荐漫游，请直接调用 music_together_* 工具。"
+        album = str(track.get("album") or "")
+        vars_map = _SafeFormatDict(
+            status_label=status_label,
+            platform=self.platform,
+            platform_label=self.platform_label,
+            online_clients=len(self._ws_clients),
+            track_name=str(track.get("name") or ""),
+            track_artist=str(track.get("artist") or ""),
+            track_album=album,
+            track_album_part=f"（专辑：{album}）" if album else "",
+            track_id=str(track.get("id") or ""),
+            position=format_mmss(pos),
+            duration=format_mmss(dur),
+            auto_recommend_text="已开启" if self.auto_recommend else "已关闭",
+            play_mode=self.play_mode,
+            queue_total=len(self.queue),
+            last_action=self.last_action_note or "暂无",
+            recent_actions=recent_actions_text or "暂无近期操作记录",
+            recent_actions_block=recent_actions_block,
+            upcoming=upcoming_text or "暂无待播曲目",
+            upcoming_block=upcoming_block,
+            lyrics=lyrics_text or "暂无歌词",
+            lyrics_block=lyrics_block,
+            lyric_before=self.lyric_context_before,
+            lyric_after=self.lyric_context_after,
+            bot_log_minutes=self.bot_visible_log_minutes,
         )
-        lines.append("</music_together_live_status>")
-        return "\n".join(lines)
+
+        custom_tpl = str(self.custom_context_prompt or "").strip()
+        if custom_tpl:
+            try:
+                rendered = custom_tpl.format_map(vars_map).strip()
+            except Exception as exc:
+                logger.warning(f"[MusicTogether] 自定义听歌视角模板渲染失败，回退默认模板: {exc}")
+                rendered = DEFAULT_CONTEXT_PROMPT_TEMPLATE.format_map(vars_map).strip()
+            if "<music_together_live_status>" not in rendered:
+                rendered = f"<music_together_live_status>\n{rendered}\n</music_together_live_status>"
+            return rendered
+
+        return DEFAULT_CONTEXT_PROMPT_TEMPLATE.format_map(vars_map).strip()

@@ -178,6 +178,26 @@
       border-color: rgba(82, 224, 196, 0.45);
       color: #b7fff0;
     }
+    .chip-btn.liked {
+      background: linear-gradient(135deg, rgba(255, 72, 110, 0.34), rgba(255, 112, 148, 0.28));
+      border-color: rgba(255, 108, 138, 0.85);
+      color: #ffdbe3;
+      box-shadow: 0 4px 16px rgba(255, 72, 110, 0.32), inset 0 0 0 1px rgba(255, 190, 204, 0.25);
+      font-weight: 600;
+    }
+    .chip-btn.liked:hover {
+      background: linear-gradient(135deg, rgba(255, 72, 110, 0.45), rgba(255, 112, 148, 0.38));
+    }
+    .chip-btn.simi-active {
+      background: linear-gradient(135deg, rgba(82, 224, 196, 0.3), rgba(114, 148, 255, 0.28));
+      border-color: rgba(82, 224, 196, 0.85);
+      color: #d6fff7;
+      box-shadow: 0 4px 16px rgba(82, 224, 196, 0.28), inset 0 0 0 1px rgba(183, 255, 240, 0.25);
+      font-weight: 600;
+    }
+    .chip-btn.simi-active:hover {
+      background: linear-gradient(135deg, rgba(82, 224, 196, 0.42), rgba(114, 148, 255, 0.36));
+    }
     .quality-select {
       appearance: none;
       -webkit-appearance: none;
@@ -674,6 +694,17 @@
       background: linear-gradient(135deg, rgba(82, 224, 196, 0.24), rgba(255, 169, 92, 0.16));
     }
     .radio-tile:hover { transform: translateY(-2px); border-color: rgba(255, 255, 255, 0.26); }
+    .radio-tile.active {
+      border-color: rgba(120, 245, 218, 0.9);
+      box-shadow: 0 0 0 1px rgba(120, 245, 218, 0.45), 0 8px 22px rgba(82, 224, 196, 0.24);
+      transform: translateY(-1px);
+    }
+    .radio-tile.active .radio-tile-title::after {
+      content: ' · 运行中';
+      font-size: 11px;
+      font-weight: 600;
+      color: #b7fff0;
+    }
     .radio-tile-title { font-size: 13.5px; font-weight: 700; }
     .radio-tile-sub { font-size: 11px; color: rgba(245, 248, 255, 0.72); margin-top: 3px; }
 
@@ -872,7 +903,9 @@
       outline: none;
     }
     .preview-modal-card {
-      max-width: 580px;
+      max-width: 660px;
+      max-height: 88vh;
+      overflow-y: auto;
     }
     .preview-meta-row {
       display: flex;
@@ -910,8 +943,118 @@
       line-height: 1.65;
       white-space: pre-wrap;
       word-break: break-word;
-      max-height: 52vh;
+      max-height: 36vh;
       overflow-y: auto;
+    }
+    .pref-box {
+      border-radius: 14px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .pref-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+    @media (max-width: 600px) {
+      .pref-grid { grid-template-columns: 1fr; }
+    }
+    .pref-field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 12px;
+      color: var(--text-dim);
+    }
+    .pref-field input,
+    .pref-field textarea {
+      width: 100%;
+      border-radius: 10px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: rgba(8, 12, 20, 0.78);
+      color: var(--text);
+      padding: 7px 10px;
+      font-size: 12.5px;
+      outline: none;
+      font-family: inherit;
+    }
+    .pref-field textarea {
+      min-height: 106px;
+      resize: vertical;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "PingFang SC", "Microsoft YaHei", monospace;
+      line-height: 1.5;
+    }
+    .pref-hint {
+      font-size: 11px;
+      color: rgba(255, 255, 255, 0.56);
+      line-height: 1.45;
+    }
+    .log-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 9px 11px;
+      border-radius: 13px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 255, 255, 0.06);
+      font-size: 12.5px;
+    }
+    .log-time {
+      flex-shrink: 0;
+      font-variant-numeric: tabular-nums;
+      font-size: 11.5px;
+      color: var(--text-dim);
+      padding-top: 2px;
+    }
+    .log-body {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .log-head {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .log-actor {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      background: rgba(255, 93, 115, 0.18);
+      color: #ffc2cc;
+      border: 1px solid rgba(255, 93, 115, 0.3);
+    }
+    .log-actor.web {
+      background: rgba(139, 125, 255, 0.18);
+      color: #d6ceff;
+      border-color: rgba(139, 125, 255, 0.34);
+    }
+    .log-actor.auto {
+      background: rgba(82, 224, 196, 0.14);
+      color: #b7fff0;
+      border-color: rgba(82, 224, 196, 0.3);
+    }
+    .log-plat {
+      font-size: 10.5px;
+      color: var(--text-dim);
+      padding: 1px 6px;
+      border-radius: 6px;
+      background: rgba(255, 255, 255, 0.06);
+    }
+    .log-text {
+      color: #eef2ff;
+      line-height: 1.45;
+      word-break: break-word;
     }
 
     /* Toast */
@@ -1152,6 +1295,7 @@
           <button class="tab-btn" data-tab="search" type="button">搜索结果</button>
           <button class="tab-btn" data-tab="playlists" type="button">我的歌单</button>
           <button class="tab-btn" data-tab="queue" type="button">播放队列 <span id="queueCount">(0)</span></button>
+          <button class="tab-btn" data-tab="logs" type="button">操作日志 <span id="logsCount">(0)</span></button>
         </nav>
 
         <!-- 推荐漫游 -->
@@ -1206,6 +1350,18 @@
           </div>
           <div id="queueList" class="scroll-list"></div>
         </div>
+
+        <!-- 操作日志 -->
+        <div id="tab-logs" class="tab-panel">
+          <div class="section-head">
+            <span id="logsSummary">记录每次切歌、点歌、暂停等操作</span>
+            <div style="display:flex;gap:6px;">
+              <button id="btnRefreshLogs" class="mini-btn" type="button">刷新</button>
+              <button id="btnClearLogs" class="mini-btn" type="button">清空日志</button>
+            </div>
+          </div>
+          <div id="logsList" class="scroll-list"></div>
+        </div>
       </section>
     </main>
   </div>
@@ -1239,11 +1395,11 @@
     </div>
   </div>
 
-  <!-- 听歌视角预览弹窗 -->
+  <!-- 听歌视角预览与自定义弹窗 -->
   <div id="previewModal" class="modal-mask">
     <div class="modal-card preview-modal-card">
       <div class="modal-head">
-        <div class="modal-title">AI 看到的实时听歌状态</div>
+        <div class="modal-title">AI 听歌视角 & 提示词设置</div>
         <div style="display:flex;gap:6px;">
           <button id="btnRefreshPreview" class="mini-btn" type="button">刷新</button>
           <button id="btnCopyPreview" class="mini-btn" type="button">复制</button>
@@ -1252,6 +1408,51 @@
       </div>
       <div id="previewMeta" class="preview-meta-row">正在读取实时状态…</div>
       <pre id="previewContent" class="preview-pre">加载中…</pre>
+      <details id="prefDetails" class="pref-box">
+        <summary style="cursor:pointer;font-size:13px;font-weight:600;color:#eef2ff;">自定义视角提示词 / 歌词范围 / 操作日志时长</summary>
+        <div class="pref-grid" style="margin-top:8px;">
+          <div class="pref-field">
+            <label for="prefWebActorQQ">网页操作者对应 QQ 号（留空自动读最近私聊 QQ 昵称）</label>
+            <input id="prefWebActorQQ" type="text" placeholder="留空自动读取；也可填指定 QQ 号" />
+          </div>
+          <div class="pref-field">
+            <label for="prefWebActorOverride">网页操作者昵称覆写（可选）</label>
+            <input id="prefWebActorOverride" type="text" placeholder="留空则显示读取到的 QQ 昵称" />
+          </div>
+          <div class="pref-field">
+            <label for="prefLogRetention">操作日志保留时长（分钟，0=不按时间清理）</label>
+            <input id="prefLogRetention" type="number" min="0" max="525600" value="1440" />
+          </div>
+          <div class="pref-field">
+            <label for="prefBotLogMins">Bot 视角可见日志时长（分钟，0=不显示）</label>
+            <input id="prefBotLogMins" type="number" min="0" max="525600" value="30" />
+          </div>
+          <div class="pref-field">
+            <label for="prefBotLogMax">Bot 视角最多显示条数（1-50）</label>
+            <input id="prefBotLogMax" type="number" min="1" max="50" value="10" />
+          </div>
+          <div class="pref-field" style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+            <div class="pref-field">
+              <label for="prefLyricBefore">歌词向前句数</label>
+              <input id="prefLyricBefore" type="number" min="0" max="30" value="2" />
+            </div>
+            <div class="pref-field">
+              <label for="prefLyricAfter">歌词向后句数</label>
+              <input id="prefLyricAfter" type="number" min="0" max="30" value="2" />
+            </div>
+          </div>
+        </div>
+        <div class="pref-field">
+          <label for="prefCustomPrompt">自定义听歌状态提示词模板（留空使用内置默认模板）</label>
+          <textarea id="prefCustomPrompt" placeholder="留空使用默认模板；可点下方「填入默认模板」在此基础上修改"></textarea>
+          <div class="pref-hint">可用变量：{status_label} {platform_label} {online_clients} {track_name} {track_artist} {track_album} {track_album_part} {track_id} {position} {duration} {auto_recommend_text} {play_mode} {queue_total} {last_action} {recent_actions} {recent_actions_block} {upcoming} {upcoming_block} {lyrics} {lyrics_block} {lyric_before} {lyric_after} {bot_log_minutes}</div>
+        </div>
+        <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;">
+          <button id="btnFillDefaultPrompt" class="mini-btn" type="button">填入默认模板</button>
+          <button id="btnResetDefaultPrompt" class="mini-btn" type="button">清空恢复默认</button>
+          <button id="btnSavePrefs" class="chip-btn primary" type="button">保存并刷新视角</button>
+        </div>
+      </details>
     </div>
   </div>
 
@@ -1306,7 +1507,13 @@
     let qrKey = '';
     let toastTimer = null;
     let lastReportAt = 0;
-    let endedGuardId = '';
+    let endedGuardKey = '';
+    let endedGuardAt = 0;
+    let errorSkipTimer = null;
+    let lastErrorSkipAt = 0;
+    let consecutiveErrorSkips = 0;
+    let defaultContextPromptText = '';
+    let prefsFormInitialized = false;
 
     const PLATFORM_META = {
       netease: {
@@ -1465,6 +1672,8 @@
       document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === 'tab-' + name));
       if (name === 'playlists' && !document.getElementById('playlistGrid').dataset.loaded) {
         loadPlaylists();
+      } else if (name === 'logs') {
+        loadActionLogs();
       }
     }
 
@@ -1474,7 +1683,7 @@
 
     // ================= 音频与状态同步 =================
 
-    async function applyState(nextState, eventType = 'state') {
+    async function applyState(nextState, eventType = 'state', extra = null) {
       state = nextState;
       if (!state) return;
 
@@ -1502,6 +1711,39 @@
         }
       }
 
+      const btnLike = document.getElementById('btnLike');
+      const btnSimiRadio = document.getElementById('btnSimiRadio');
+      const tileFM = document.getElementById('tileFM');
+      const tileDaily = document.getElementById('tileDaily');
+      const tileSimi = document.getElementById('tileSimi');
+
+      function syncLikeAndRadioButtons(st) {
+        const hasTrack = !!(st && st.current_track);
+        const liked = !!(hasTrack && st.current_track_liked);
+        if (btnLike) {
+          btnLike.classList.toggle('liked', liked);
+          btnLike.setAttribute('aria-pressed', liked ? 'true' : 'false');
+          btnLike.textContent = liked ? '♥ 已红心' : '♡ 红心';
+          btnLike.title = liked ? '已加入我喜欢，再次点击取消红心' : '加入我喜欢（红心收藏）';
+        }
+        const recSrc = String((st && st.recommend_source) || 'auto');
+        const simiOn = recSrc === 'simi' && !!(st && st.auto_recommend);
+        const fmOn = recSrc === 'fm' && !!(st && st.auto_recommend);
+        const dailyOn = recSrc === 'daily' && !!(st && st.auto_recommend);
+        const seedName = st && st.simi_seed_track && st.simi_seed_track.name ? st.simi_seed_track.name : '';
+        if (btnSimiRadio) {
+          btnSimiRadio.classList.toggle('simi-active', simiOn);
+          btnSimiRadio.setAttribute('aria-pressed', simiOn ? 'true' : 'false');
+          btnSimiRadio.textContent = simiOn ? '∞ 相似漫游中' : '∞ 相似漫游';
+          btnSimiRadio.title = simiOn
+            ? `相似漫游持续生效中${seedName ? '（种子：《' + seedName + '》）' : ''}，播完会继续按相似曲风补歌；再次点击可退出`
+            : '根据当前歌曲开启相似漫游，切歌后持续生效';
+        }
+        if (tileFM) tileFM.classList.toggle('active', fmOn);
+        if (tileDaily) tileDaily.classList.toggle('active', dailyOn);
+        if (tileSimi) tileSimi.classList.toggle('active', simiOn);
+      }
+
       // 顶栏信息
       lastActionText.textContent = state.last_action_note || '已同步，随时点歌切歌';
       btnAutoRec.classList.toggle('active', !!state.auto_recommend);
@@ -1512,6 +1754,7 @@
       if (state.quality && qualitySelect.value !== state.quality) {
         qualitySelect.value = state.quality;
       }
+      syncLikeAndRadioButtons(state);
 
       if (state.logged_in && state.profile) {
         const av = state.profile.avatar ? `<img class="user-avatar" src="${esc(state.profile.avatar)}" alt="" />` : '';
@@ -1525,10 +1768,12 @@
       document.getElementById('queueCount').textContent = `(${qLen})`;
       document.getElementById('queueSummary').textContent = `共 ${qLen} 首 · 自动续播${state.auto_recommend ? '已开' : '已关'}`;
       syncQueueViewFromState();
+      renderActionLogsFromState(state);
 
       if (!track) {
         currentLoadedSongId = '';
         currentLoadedPlatform = activePlatform;
+        endedGuardKey = '';
         audio.pause();
         audio.removeAttribute('src');
         vinylWrap.classList.remove('playing');
@@ -1564,9 +1809,12 @@
         renderLyrics(state.lyrics);
       }
 
-      // 切换平台、切换曲目或切换音质时重新加载音频流（切音质时尽量保持原进度）
+      // 切换平台、切换曲目、重播同一首或切换音质时重新加载/重置音频流
       const activeQuality = state.quality || 'lossless';
       const songChanged = String(track.id) !== currentLoadedSongId || activePlatform !== currentLoadedPlatform;
+      const isReplaySame = !songChanged && eventType === 'track_change' && (
+        (extra && extra.replay) || (state.position_sec || 0) <= 1.2
+      );
       const qualityChanged = !songChanged && (eventType === 'quality_change' || activeQuality !== currentLoadedQuality);
       if (songChanged || qualityChanged) {
         const resumePos = qualityChanged ? (audio.currentTime || state.position_sec || 0) : (state.position_sec || 0);
@@ -1574,8 +1822,13 @@
         currentLoadedPlatform = activePlatform;
         currentLoadedQuality = activeQuality;
         if (songChanged) {
-          endedGuardId = '';
+          endedGuardKey = '';
+          endedGuardAt = 0;
           activeLyricIdx = -1;
+          if (errorSkipTimer) {
+            clearTimeout(errorSkipTimer);
+            errorSkipTimer = null;
+          }
         }
         audio.src = `/api/stream/${encodeURIComponent(track.id)}?platform=${encodeURIComponent(activePlatform)}&quality=${encodeURIComponent(activeQuality)}&v=${Date.now()}`;
         audio.load();
@@ -1587,6 +1840,14 @@
             }
           });
         }
+      } else if (isReplaySame) {
+        // 单曲循环或仅剩一首歌重播：显式归零并清掉播完防重入锁
+        endedGuardKey = '';
+        endedGuardAt = 0;
+        activeLyricIdx = -1;
+        try {
+          audio.currentTime = 0;
+        } catch (_) {}
       } else if (eventType === 'seek' || Math.abs((audio.currentTime || 0) - (state.position_sec || 0)) > 3.2) {
         if (isFinite(audio.duration) && state.position_sec >= 0 && state.position_sec <= audio.duration) {
           audio.currentTime = state.position_sec;
@@ -1684,6 +1945,43 @@
     audio.volume = parseFloat(volumeSlider.value);
     volumeSlider.addEventListener('input', () => { audio.volume = parseFloat(volumeSlider.value); });
 
+    async function triggerAutoNext(reason = 'ended') {
+      if (!currentLoadedSongId) return;
+      const guardKey = `${activePlatform}:${currentLoadedSongId}:${state?.current_index ?? -1}`;
+      const now = Date.now();
+      if (endedGuardKey === guardKey && (now - endedGuardAt) < 4000) return;
+      endedGuardKey = guardKey;
+      endedGuardAt = now;
+      try {
+        const res = await api('/api/control/next', 'POST', {
+          ended_naturally: true,
+          expected_song_id: currentLoadedSongId,
+          reason,
+        });
+        // 即使 WebSocket 暂时断开或延迟，也直接应用接口返回的新状态，确保立即自动切到下一首
+        if (res && res.state && (!ws || ws.readyState !== WebSocket.OPEN)) {
+          await applyState(res.state, 'track_change', { replay: !!res.replay, ended_naturally: true });
+        }
+        // 单曲循环或同曲重播时重置本地防重入锁，保证下一次播完还能继续循环
+        if (res && res.replay) {
+          endedGuardKey = '';
+          endedGuardAt = 0;
+        }
+      } catch (err) {
+        endedGuardKey = '';
+        endedGuardAt = 0;
+        showToast('自动切歌失败：' + err.message);
+      }
+    }
+
+    audio.addEventListener('playing', () => {
+      consecutiveErrorSkips = 0;
+      if (errorSkipTimer) {
+        clearTimeout(errorSkipTimer);
+        errorSkipTimer = null;
+      }
+    });
+
     audio.addEventListener('timeupdate', () => {
       const cur = audio.currentTime || 0;
       const dur = isFinite(audio.duration) && audio.duration > 0 ? audio.duration : (state?.duration_sec || 0);
@@ -1707,27 +2005,55 @@
           is_playing: !audio.paused,
         }));
       }
-    });
 
-    audio.addEventListener('ended', async () => {
-      if (!currentLoadedSongId || endedGuardId === currentLoadedSongId) return;
-      endedGuardId = currentLoadedSongId;
-      try {
-        await api('/api/control/next', 'POST', { ended_naturally: true });
-      } catch (err) {
-        endedGuardId = '';
-        showToast('自动切歌失败：' + err.message);
+      // 兜底：部分浏览器/流媒体在极少数曲目结尾不会触发 ended（卡在尾帧），检测到已达末尾自动推进
+      if (
+        !isSeeking &&
+        state &&
+        state.is_playing &&
+        isFinite(audio.duration) &&
+        audio.duration > 3 &&
+        cur >= audio.duration - 0.18 &&
+        audio.ended
+      ) {
+        triggerAutoNext('tail_ended');
       }
     });
 
+    audio.addEventListener('ended', async () => {
+      await triggerAutoNext('ended');
+    });
+
     audio.addEventListener('error', () => {
-      if (!currentLoadedSongId) return;
+      if (!currentLoadedSongId || !audio.getAttribute('src')) return;
+      const now = Date.now();
+      if (now - lastErrorSkipAt < 1800) return;
+      lastErrorSkipAt = now;
+      consecutiveErrorSkips += 1;
+      if (consecutiveErrorSkips > 5) {
+        showToast('连续多首曲目加载失败，请检查网络或登录态');
+        return;
+      }
       showToast('这首歌音源受限或暂时无法播放，自动尝试下一首…');
-      setTimeout(() => {
+      if (errorSkipTimer) clearTimeout(errorSkipTimer);
+      errorSkipTimer = setTimeout(() => {
+        errorSkipTimer = null;
         if (state && state.is_playing) {
-          api('/api/control/next', 'POST', { ended_naturally: true }).catch(() => {});
+          triggerAutoNext('error');
         }
       }, 1500);
+    });
+
+    document.addEventListener('visibilitychange', async () => {
+      if (document.visibilityState !== 'visible') return;
+      // 切回前台时立即对齐一次服务端状态（应对手机息屏/后台切歌后不同步）
+      try {
+        const st = await api('/api/state');
+        if (st) await applyState(st, 'state');
+      } catch (_) {}
+      if (state && state.is_playing && audio.ended) {
+        triggerAutoNext('visibility_resume');
+      }
     });
 
     seekSlider.addEventListener('input', () => {
@@ -1802,12 +2128,35 @@
     document.getElementById('btnLike').addEventListener('click', async () => {
       if (!state || !state.current_track) return;
       const pMeta = getPlatMeta(activePlatform);
+      const nextLike = !state.current_track_liked;
       try {
-        const res = await api('/api/like', 'POST', { song_id: state.current_track.id, like: true });
-        showToast(res.ok ? `已加入${pMeta.short}我喜欢 ♥` : (res.error || `需要先登录${pMeta.short}`));
+        const res = await api('/api/like', 'POST', { song_id: state.current_track.id, like: nextLike });
+        if (!res.ok) {
+          showToast(res.error || `需要先登录${pMeta.short}`);
+          return;
+        }
+        state.current_track_liked = !!res.liked;
+        const btnLikeEl = document.getElementById('btnLike');
+        if (btnLikeEl) {
+          btnLikeEl.classList.toggle('liked', !!res.liked);
+          btnLikeEl.setAttribute('aria-pressed', res.liked ? 'true' : 'false');
+          btnLikeEl.textContent = res.liked ? '♥ 已红心' : '♡ 红心';
+          btnLikeEl.title = res.liked ? '已加入我喜欢，再次点击取消红心' : '加入我喜欢（红心收藏）';
+        }
+        showToast(res.liked ? `已加入${pMeta.short}我喜欢 ♥` : `已从${pMeta.short}我喜欢取消红心`);
       } catch (err) { showToast(err.message); }
     });
-    document.getElementById('btnSimiRadio').addEventListener('click', () => startRadio('simi'));
+    document.getElementById('btnSimiRadio').addEventListener('click', async () => {
+      const simiOn = !!(state && state.recommend_source === 'simi' && state.auto_recommend);
+      if (simiOn) {
+        try {
+          await api('/api/control/mode', 'POST', { recommend_source: 'auto' });
+          showToast('已退出相似漫游，切回默认混合推荐');
+        } catch (err) { showToast(err.message); }
+      } else {
+        await startRadio('simi');
+      }
+    });
 
     if ('mediaSession' in navigator) {
       try {
@@ -2007,7 +2356,17 @@
 
     document.getElementById('tileFM').addEventListener('click', () => startRadio('fm'));
     document.getElementById('tileDaily').addEventListener('click', () => startRadio('daily'));
-    document.getElementById('tileSimi').addEventListener('click', () => startRadio('simi'));
+    document.getElementById('tileSimi').addEventListener('click', async () => {
+      const simiOn = !!(state && state.recommend_source === 'simi' && state.auto_recommend);
+      if (simiOn) {
+        try {
+          await api('/api/control/mode', 'POST', { recommend_source: 'auto' });
+          showToast('已退出相似漫游，切回默认混合推荐');
+        } catch (err) { showToast(err.message); }
+      } else {
+        await startRadio('simi');
+      }
+    });
     document.getElementById('btnRefreshDiscover').addEventListener('click', loadDiscover);
     document.getElementById('btnAppendRec').addEventListener('click', async () => {
       try {
@@ -2284,19 +2643,127 @@
       closeLoginModal();
     });
 
-    // ================= AI 听歌视角实时预览 =================
+    // ================= 操作日志面板 =================
+
+    function renderActionLogsList(logs, meta = null) {
+      const box = document.getElementById('logsList');
+      const countEl = document.getElementById('logsCount');
+      const sumEl = document.getElementById('logsSummary');
+      const rows = Array.isArray(logs) ? logs : [];
+      const total = meta && Number.isFinite(meta.total) ? meta.total : rows.length;
+      if (countEl) countEl.textContent = `(${total})`;
+      if (sumEl && meta) {
+        const ret = Number(meta.retention_minutes ?? 1440);
+        const vis = Number(meta.bot_visible_log_minutes ?? 30);
+        const retText = ret > 0 ? `日志保留 ${ret} 分钟` : '日志不按时间清理';
+        const visText = vis > 0 ? `Bot 可见最近 ${vis} 分钟` : 'Bot 视角不展示日志';
+        sumEl.textContent = `共 ${total} 条 · ${retText} · ${visText}`;
+      }
+      if (!box) return;
+      if (!rows.length) {
+        box.innerHTML = '<div class="lyric-empty">还没有操作记录，切歌、点歌或暂停后会记录在这里</div>';
+        return;
+      }
+      const currentWebActor = String((state && state.web_actor_name) || '网页端');
+      box.innerHTML = rows.map((row) => {
+        const actor = String(row.actor || '未知');
+        const cls = (actor === '网页端' || actor === currentWebActor)
+          ? 'web'
+          : (actor === '自动连播' || actor === '推荐补曲' ? 'auto' : '');
+        const platLabel = row.platform_label ? `<span class="log-plat">${esc(row.platform_label)}</span>` : '';
+        return `
+          <div class="log-item">
+            <div class="log-time" title="${esc(row.datetime_text || '')}">${esc(row.time_text || '--:--:--')}</div>
+            <div class="log-body">
+              <div class="log-head">
+                <span class="log-actor ${cls}">${esc(actor)}</span>
+                ${platLabel}
+              </div>
+              <div class="log-text">${esc(row.summary || '')}</div>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    function renderActionLogsFromState(st) {
+      if (!st) return;
+      const prefs = st.preferences || {};
+      renderActionLogsList(st.action_logs || [], {
+        total: Number.isFinite(st.action_logs_total) ? st.action_logs_total : (st.action_logs || []).length,
+        retention_minutes: prefs.action_log_retention_minutes,
+        bot_visible_log_minutes: prefs.bot_visible_log_minutes,
+      });
+    }
+
+    async function loadActionLogs() {
+      try {
+        const res = await api('/api/logs?limit=120');
+        renderActionLogsList(res.logs || [], {
+          total: res.total,
+          retention_minutes: res.retention_minutes,
+          bot_visible_log_minutes: res.bot_visible_log_minutes,
+        });
+      } catch (err) {
+        showToast('读取操作日志失败：' + err.message);
+      }
+    }
+
+    document.getElementById('btnRefreshLogs').addEventListener('click', loadActionLogs);
+    document.getElementById('btnClearLogs').addEventListener('click', async () => {
+      try {
+        await api('/api/logs/clear', 'POST', {});
+        showToast('已清空操作日志');
+        loadActionLogs();
+      } catch (err) {
+        showToast('清空失败：' + err.message);
+      }
+    });
+
+    // ================= AI 听歌视角实时预览 & 自定义配置 =================
 
     const previewModal = document.getElementById('previewModal');
     const previewMeta = document.getElementById('previewMeta');
     const previewContent = document.getElementById('previewContent');
     let previewTimer = null;
 
-    async function refreshLlmPreview() {
+    function fillPrefsForm(prefs, force = false, extraMeta = null) {
+      if (!prefs) return;
+      if (prefs.default_context_prompt) {
+        defaultContextPromptText = prefs.default_context_prompt;
+      }
+      if (!force && prefsFormInitialized) return;
+      prefsFormInitialized = true;
+      const qqEl = document.getElementById('prefWebActorQQ');
+      const ovEl = document.getElementById('prefWebActorOverride');
+      if (qqEl && extraMeta && typeof extraMeta.web_actor_qq === 'string') {
+        qqEl.value = extraMeta.web_actor_qq;
+      }
+      if (ovEl && extraMeta && typeof extraMeta.web_actor_name_override === 'string') {
+        ovEl.value = extraMeta.web_actor_name_override;
+        ovEl.placeholder = `当前生效：${extraMeta.resolved_web_actor_name || '网页端'}`;
+      }
+      document.getElementById('prefLogRetention').value = String(prefs.action_log_retention_minutes ?? 1440);
+      document.getElementById('prefBotLogMins').value = String(prefs.bot_visible_log_minutes ?? 30);
+      document.getElementById('prefBotLogMax').value = String(prefs.bot_visible_log_max_items ?? 10);
+      document.getElementById('prefLyricBefore').value = String(prefs.lyric_context_before ?? 2);
+      document.getElementById('prefLyricAfter').value = String(prefs.lyric_context_after ?? 2);
+      document.getElementById('prefCustomPrompt').value = String(prefs.custom_context_prompt || '');
+    }
+
+    async function refreshLlmPreview(syncPrefs = false) {
       try {
         const res = await api('/api/llm-preview');
+        const prefs = res.preferences || {};
+        fillPrefsForm(prefs, syncPrefs, res);
         const badges = [];
         badges.push(`<span class="preview-badge ${res.will_inject ? '' : 'off'}">${res.will_inject ? '● 对话时会自动注入' : '○ 当前不会注入'}</span>`);
         badges.push(`<span class="preview-badge ${res.private_chat_only_inject ? '' : 'off'}">${res.private_chat_only_inject ? '仅私聊生效' : '私聊/群聊均生效'}</span>`);
+        if (res.resolved_web_actor_name) {
+          badges.push(`<span class="preview-badge">网页操作者：${esc(res.resolved_web_actor_name)}</span>`);
+        }
+        badges.push(`<span class="preview-badge">歌词范围：前 ${prefs.lyric_context_before ?? 2} / 后 ${prefs.lyric_context_after ?? 2} 句</span>`);
+        badges.push(`<span class="preview-badge">Bot 可见日志：${(prefs.bot_visible_log_minutes ?? 30) > 0 ? `最近 ${prefs.bot_visible_log_minutes ?? 30} 分钟` : '关闭'}</span>`);
         badges.push(`<span>每 2 秒自动同步</span>`);
         previewMeta.innerHTML = badges.join('');
         previewContent.textContent = res.context_block || '（当前暂无正在播放的曲目，或已超过暂停保留时长，暂不向对话注入听歌上下文）';
@@ -2306,10 +2773,11 @@
     }
 
     function openPreviewModal() {
+      prefsFormInitialized = false;
       previewModal.classList.add('show');
-      refreshLlmPreview();
+      refreshLlmPreview(true);
       clearInterval(previewTimer);
-      previewTimer = setInterval(refreshLlmPreview, 2000);
+      previewTimer = setInterval(() => refreshLlmPreview(false), 2000);
     }
 
     function closePreviewModal() {
@@ -2320,7 +2788,36 @@
 
     document.getElementById('btnPreviewCtx').addEventListener('click', openPreviewModal);
     document.getElementById('btnClosePreview').addEventListener('click', closePreviewModal);
-    document.getElementById('btnRefreshPreview').addEventListener('click', refreshLlmPreview);
+    document.getElementById('btnRefreshPreview').addEventListener('click', () => refreshLlmPreview(true));
+    document.getElementById('btnFillDefaultPrompt').addEventListener('click', () => {
+      if (defaultContextPromptText) {
+        document.getElementById('prefCustomPrompt').value = defaultContextPromptText;
+        showToast('已填入内置默认模板，可按需修改后保存');
+      }
+    });
+    document.getElementById('btnResetDefaultPrompt').addEventListener('click', () => {
+      document.getElementById('prefCustomPrompt').value = '';
+      showToast('已清空自定义模板，点击保存即恢复默认');
+    });
+    document.getElementById('btnSavePrefs').addEventListener('click', async () => {
+      const payload = {
+        web_actor_qq: (document.getElementById('prefWebActorQQ')?.value || '').trim(),
+        web_actor_name_override: (document.getElementById('prefWebActorOverride')?.value || '').trim(),
+        action_log_retention_minutes: parseInt(document.getElementById('prefLogRetention').value, 10) || 0,
+        bot_visible_log_minutes: parseInt(document.getElementById('prefBotLogMins').value, 10) || 0,
+        bot_visible_log_max_items: parseInt(document.getElementById('prefBotLogMax').value, 10) || 10,
+        lyric_context_before: parseInt(document.getElementById('prefLyricBefore').value, 10) || 0,
+        lyric_context_after: parseInt(document.getElementById('prefLyricAfter').value, 10) || 0,
+        custom_context_prompt: document.getElementById('prefCustomPrompt').value,
+      };
+      try {
+        await api('/api/preferences', 'POST', payload);
+        showToast('听歌视角与日志设置已保存');
+        await refreshLlmPreview(true);
+      } catch (err) {
+        showToast('保存设置失败：' + err.message);
+      }
+    });
     document.getElementById('btnCopyPreview').addEventListener('click', async () => {
       try {
         await navigator.clipboard.writeText(previewContent.textContent || '');
@@ -2343,7 +2840,7 @@
       ws.onmessage = (ev) => {
         try {
           const msg = JSON.parse(ev.data);
-          if (msg.state) applyState(msg.state, msg.type || 'state');
+          if (msg.state) applyState(msg.state, msg.type || 'state', msg.extra || null);
         } catch (_) {}
       };
       ws.onclose = () => {
