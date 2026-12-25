@@ -211,6 +211,7 @@ class QQMusicClient:
         self._playlist_meta_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._qr_sessions: dict[str, dict[str, Any]] = {}
         self._guid = str(random.randint(1000000000, 9999999999))
+        self._last_refresh_attempt_at: float = 0.0
         self.set_cookie(cookie)
 
     def set_cookie(self, raw_cookie: str) -> None:
@@ -218,6 +219,112 @@ class QQMusicClient:
         self._cookies = parsed
         self._url_cache.clear()
         self._playlist_meta_cache.clear()
+        # 优先复用 Cookie 中的 pgv_pvid 作为 guid（避免随机 guid 触发 QQ 音乐 104009 invalidq 风控）
+        pvid = str(parsed.get("pgv_pvid") or "").strip()
+        if pvid.isdigit() and 6 <= len(pvid) <= 16:
+            self._guid = pvid
+
+    @property
+    def can_refresh_musickey(self) -> bool:
+        return bool(
+            self.uin != "0"
+            and (
+                self._cookies.get("psrf_qqrefresh_token")
+                or self._cookies.get("wxrefresh_token")
+            )
+            and (
+                self._cookies.get("psrf_qqopenid")
+                or self._cookies.get("wxopenid")
+            )
+        )
+
+    def is_musickey_likely_expired(self, *, max_age_sec: int = 230000) -> bool:
+        """QQ 音乐 qm_keyst/qqmusic_key 通常 72 小时(259200s)过期，超过约 64 小时即提前续签。"""
+        ct_raw = str(self._cookies.get("psrf_musickey_createtime") or "").strip()
+        if not ct_raw.isdigit():
+            return False
+        ct = int(ct_raw)
+        if ct <= 0:
+            return False
+        return (time.time() - ct) >= max_age_sec
+
+    async def refresh_musickey(self, *, force: bool = False) -> dict[str, Any]:
+        """使用 Cookie 中的 psrf_qqrefresh_token / psrf_qqopenid 静默续签 qm_keyst 与 qqmusic_key。"""
+        if not self.can_refresh_musickey:
+            return {"ok": False, "error": "缺少 refresh_token 或 openid，无法自动续签"}
+        now = time.time()
+        if not force and (now - self._last_refresh_attempt_at) < 45.0:
+            return {"ok": False, "error": "刚刚已尝试续签，跳过频繁重试"}
+        self._last_refresh_attempt_at = now
+
+        is_wx = bool(self._cookies.get("wxrefresh_token") and self._cookies.get("wxopenid")) and not bool(
+            self._cookies.get("psrf_qqrefresh_token")
+        )
+        openid = str(self._cookies.get("wxopenid") if is_wx else self._cookies.get("psrf_qqopenid") or "").strip()
+        access_token = str(self._cookies.get("psrf_qqaccess_token") or "").strip()
+        refresh_token = str(
+            self._cookies.get("wxrefresh_token") if is_wx else self._cookies.get("psrf_qqrefresh_token") or ""
+        ).strip()
+        login_mode = 1 if is_wx else 2
+        try:
+            musicid = int(self.uin) if self.uin.isdigit() else 0
+        except Exception:
+            musicid = 0
+
+        try:
+            res = await self.musicu_post(
+                {
+                    "req_0": {
+                        "module": "music.login.LoginServer",
+                        "method": "Login",
+                        "param": {
+                            "openid": openid,
+                            "access_token": access_token,
+                            "refresh_token": refresh_token,
+                            "musicid": musicid,
+                            "musickey": self.auth_key,
+                            "refresh_key": "",
+                            "loginMode": login_mode,
+                        },
+                    }
+                }
+            )
+        except Exception as exc:
+            return {"ok": False, "error": f"续签请求失败: {exc}"}
+
+        req0 = res.get("req_0") or {}
+        data = req0.get("data") or {}
+        new_key = str(data.get("musickey") or "").strip()
+        if int(req0.get("code", -1)) != 0 or not new_key:
+            return {
+                "ok": False,
+                "error": str(data.get("errMsg") or data.get("errtip") or f"续签返回异常(code={req0.get('code')})"),
+            }
+
+        self._cookies["qm_keyst"] = new_key
+        self._cookies["qqmusic_key"] = new_key
+        create_ts = int(data.get("musickeyCreateTime") or int(time.time()))
+        self._cookies["psrf_musickey_createtime"] = str(create_ts)
+        if data.get("refresh_token"):
+            if is_wx:
+                self._cookies["wxrefresh_token"] = str(data["refresh_token"])
+            else:
+                self._cookies["psrf_qqrefresh_token"] = str(data["refresh_token"])
+        if data.get("access_token") and not is_wx:
+            self._cookies["psrf_qqaccess_token"] = str(data["access_token"])
+        if data.get("encryptUin"):
+            self._cookies["euin"] = str(data["encryptUin"])
+        if data.get("musicid"):
+            self._cookies["uin"] = str(data["musicid"])
+        self._url_cache.clear()
+        self._playlist_meta_cache.clear()
+        return {
+            "ok": True,
+            "musickey": new_key,
+            "musickey_create_time": create_ts,
+            "key_expires_in": int(data.get("keyExpiresIn") or 259200),
+            "cookie": self.cookie_string,
+        }
 
     @property
     def cookie_string(self) -> str:
@@ -587,10 +694,18 @@ class QQMusicClient:
                         if rd.get("musickey"):
                             collected["qm_keyst"] = str(rd["musickey"])
                             collected["qqmusic_key"] = str(rd["musickey"])
+                        if rd.get("musickeyCreateTime"):
+                            collected["psrf_musickey_createtime"] = str(rd["musickeyCreateTime"])
                         if rd.get("musicid"):
                             collected["uin"] = str(rd["musicid"])
                         if rd.get("euin"):
                             collected["euin"] = str(rd["euin"])
+                        if rd.get("openid"):
+                            collected["psrf_qqopenid"] = str(rd["openid"])
+                        if rd.get("unionid"):
+                            collected["psrf_qqunionid"] = str(rd["unionid"])
+                        if rd.get("access_token"):
+                            collected["psrf_qqaccess_token"] = str(rd["access_token"])
                         if rd.get("refresh_token"):
                             collected["psrf_qqrefresh_token"] = str(rd["refresh_token"])
                     except Exception:
@@ -1406,7 +1521,7 @@ class QQMusicClient:
         self,
         songmid: str,
         filenames: list[str],
-    ) -> tuple[str, list[dict[str, Any]]]:
+    ) -> tuple[str, list[dict[str, Any]], int]:
         """一次 musicu 请求批量探测多个音质文件名的可用直链（节省 RTT）。"""
         count = len(filenames)
         res = await self.musicu_post(
@@ -1426,13 +1541,12 @@ class QQMusicClient:
                 }
             }
         )
-        d0 = (res.get("req_0") or {}).get("data") or {}
+        req0 = res.get("req_0") or {}
+        d0 = req0.get("data") or {}
+        retcode = int(d0.get("retcode") if d0.get("retcode") is not None else req0.get("code", 0))
         sips = [s for s in (d0.get("sip") or []) if isinstance(s, str) and s.startswith("http")]
         sip = sips[0] if sips else "https://ws.stream.qqmusic.qq.com/"
-        if sip.startswith("http://"):
-            # aqqmusic.tc.qq.com 同时支持 http/https，后端代理请求 http 也完全安全，避免证书问题保持原协议
-            pass
-        return sip, (d0.get("midurlinfo") or [])
+        return sip, (d0.get("midurlinfo") or []), retcode
 
     async def get_song_url(
         self,
@@ -1451,6 +1565,12 @@ class QQMusicClient:
         cached = self._url_cache.get(cache_key)
         if cached and now - cached[0] < 480:
             return cached[1]
+
+        # 若 musickey 已接近或超过 72 小时有效期，先静默续签一次避免掉成试听片段
+        refreshed_cookie = False
+        if self.can_refresh_musickey and self.is_musickey_likely_expired():
+            rf = await self.refresh_musickey()
+            refreshed_cookie = bool(rf.get("ok"))
 
         songmid, media_mid = await self._resolve_mids(sid)
         chain = QQ_QUALITY_FALLBACK.get(requested_level, ("lossless", "exhigh", "higher", "standard")) if auto_downgrade else (requested_level,)
@@ -1481,39 +1601,60 @@ class QQMusicClient:
                 seen_fn.add(tfn)
                 candidates.append((tfn, "mp3", "trial", 128000, True))
 
-        sip, infos = await self._batch_vkey_query(songmid, [c[0] for c in candidates])
+        def _pick_from_infos(
+            sip_val: str,
+            infos_val: list[dict[str, Any]],
+        ) -> tuple[str, str, str, int, bool, bool]:
+            """返回 (url, ext, level, br, is_trial, has_auth_denied)。"""
+            p_url = ""
+            p_ext = "mp3"
+            p_level = requested_level
+            p_br = 0
+            p_trial = False
+            auth_denied = False
 
-        picked_url = ""
-        picked_ext = "mp3"
-        picked_level = requested_level
-        picked_br = 0
-        picked_trial = False
+            info_by_fn = {str(m.get("filename") or ""): m for m in infos_val if isinstance(m, dict)}
+            t_fallback: tuple[str, str, str, int] | None = None
 
-        # 按 candidates 顺序挑第一条拿到有效 purl 的完整音源；无完整音源时再落到试听片段
-        info_by_fn = {str(m.get("filename") or ""): m for m in infos if isinstance(m, dict)}
-        trial_fallback: tuple[str, str, str, int] | None = None
+            for idx, (fn, ext, out_lv, br, is_trial) in enumerate(candidates):
+                m = info_by_fn.get(fn) or (infos_val[idx] if idx < len(infos_val) and isinstance(infos_val[idx], dict) else None)
+                if not m:
+                    continue
+                if not is_trial and int(m.get("result") or 0) in (104003, 1000):
+                    auth_denied = True
+                purl = str(m.get("purl") or "").strip()
+                if not purl:
+                    continue
+                full_url = purl if purl.startswith("http") else (sip_val.rstrip("/") + "/" + purl.lstrip("/"))
+                if not is_trial:
+                    p_url = full_url
+                    p_ext = ext
+                    p_level = out_lv
+                    p_br = br
+                    p_trial = False
+                    break
+                elif t_fallback is None:
+                    t_fallback = (full_url, ext, out_lv, br)
 
-        for idx, (fn, ext, out_lv, br, is_trial) in enumerate(candidates):
-            m = info_by_fn.get(fn) or (infos[idx] if idx < len(infos) and isinstance(infos[idx], dict) else None)
-            if not m:
-                continue
-            purl = str(m.get("purl") or "").strip()
-            if not purl:
-                continue
-            full_url = purl if purl.startswith("http") else (sip.rstrip("/") + "/" + purl.lstrip("/"))
-            if not is_trial:
-                picked_url = full_url
-                picked_ext = ext
-                picked_level = out_lv
-                picked_br = br
-                picked_trial = False
-                break
-            elif trial_fallback is None:
-                trial_fallback = (full_url, ext, out_lv, br)
+            if not p_url and t_fallback:
+                p_url, p_ext, p_level, p_br = t_fallback
+                p_trial = True
+            return p_url, p_ext, p_level, p_br, p_trial, auth_denied
 
-        if not picked_url and trial_fallback:
-            picked_url, picked_ext, picked_level, picked_br = trial_fallback
-            picked_trial = True
+        sip, infos, retcode = await self._batch_vkey_query(songmid, [c[0] for c in candidates])
+        picked_url, picked_ext, picked_level, picked_br, picked_trial, auth_denied = _pick_from_infos(sip, infos)
+
+        # 若完整版鉴权失败(104003/1000/104009)或仅落到试听，且持有 refresh_token，自动静默续签 musickey 后重试一次
+        if (not picked_url or picked_trial) and not refreshed_cookie and self.can_refresh_musickey and (
+            retcode in (1000, 104003, 104009) or auth_denied or picked_trial
+        ):
+            rf = await self.refresh_musickey(force=True)
+            if rf.get("ok"):
+                refreshed_cookie = True
+                sip2, infos2, _ = await self._batch_vkey_query(songmid, [c[0] for c in candidates])
+                u2, e2, l2, b2, t2, _ = _pick_from_infos(sip2, infos2)
+                if u2 and (not t2 or not picked_url):
+                    picked_url, picked_ext, picked_level, picked_br, picked_trial = u2, e2, l2, b2, t2
 
         downgraded = bool(picked_url) and (picked_level != requested_level)
         result = {
@@ -1528,6 +1669,7 @@ class QQMusicClient:
             "level_label": QQ_QUALITY_LABELS.get(picked_level, QUALITY_LABELS.get(picked_level, picked_level)),
             "downgraded": downgraded,
             "is_trial": picked_trial,
+            "cookie_refreshed": refreshed_cookie,
             "platform": "qq",
         }
         if not picked_url:

@@ -658,6 +658,37 @@ class MusicRoomService:
         }
         self.auth_files[plat].write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    def persist_refreshed_platform_cookie(self, platform: str) -> None:
+        """当客户端（如 QQ 音乐 refresh_musickey）在运行中自动续签了 Cookie，持久化到本地 auth 并尝试同步回写链接解析配置。"""
+        plat = normalize_platform(platform, default=self.platform)
+        now = time.time()
+        try:
+            self.save_auth(plat, source="auto_refresh", updated_at=now)
+        except Exception as exc:
+            logger.debug(f"[MusicTogether] 保存续签后的 {plat} Cookie 失败: {exc}")
+
+        if not self.import_cookie_from_link_parser or not self._link_parser_cfg_path.exists():
+            return
+        cfg_key = "qq_music_cookies" if plat == "qq" else "netease_music_cookies"
+        new_cookie = self.clients[plat].cookie_string
+        if not new_cookie:
+            return
+        try:
+            raw_text = self._link_parser_cfg_path.read_text(encoding="utf-8-sig")
+            cfg = json.loads(raw_text)
+            if isinstance(cfg, dict) and isinstance(cfg.get("cookies"), dict):
+                if cfg["cookies"].get(cfg_key) != new_cookie:
+                    cfg["cookies"][cfg_key] = new_cookie
+                    self._link_parser_cfg_path.write_text(
+                        json.dumps(cfg, ensure_ascii=False, indent=2),
+                        encoding="utf-8",
+                    )
+                    self._last_synced_link_mtime = float(self._link_parser_cfg_path.stat().st_mtime)
+                    self._last_synced_link_fp[plat] = _extract_cookie_fingerprint(plat, new_cookie)
+                    logger.info(f"[MusicTogether] 已将自动续签的 {PLATFORM_LABELS[plat]} Cookie 回写到链接解析插件配置")
+        except Exception as exc:
+            logger.debug(f"[MusicTogether] 回写续签后的 {plat} Cookie 到链接解析配置失败: {exc}")
+
     def _sync_active_to_platform_bucket(self) -> None:
         self._platform_states[self.platform] = {
             "queue": self.queue[: self.MAX_QUEUE_SIZE],
@@ -1287,6 +1318,8 @@ class MusicRoomService:
         lyrics_task = self.client.get_lyrics(sid)
         url_task = self.client.get_song_url(sid, level=self.default_quality)
         lyrics, stream_info = await asyncio.gather(lyrics_task, url_task)
+        if stream_info.get("cookie_refreshed"):
+            self.persist_refreshed_platform_cookie(self.platform)
         self.current_lyrics = lyrics
         self.current_stream_meta = {
             "song_id": sid,

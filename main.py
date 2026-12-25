@@ -953,6 +953,8 @@ class MusicTogetherPlugin(Star):
             plat_default_q = self.room.platform_qualities.get(plat, self.room.default_quality)
             req_level = normalize_platform_quality(plat, quality, default=plat_default_q) if quality else plat_default_q
             info = await client.get_song_url(song_id, level=req_level, auto_downgrade=True)
+            if info.get("cookie_refreshed"):
+                self.room.persist_refreshed_platform_cookie(plat)
             audio_url = str(info.get("url") or "")
             if not audio_url:
                 raise HTTPException(
