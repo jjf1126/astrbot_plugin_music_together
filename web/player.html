@@ -218,39 +218,68 @@
       background-repeat: no-repeat;
     }
     .quality-select:hover { background-color: rgba(255, 255, 255, 0.15); }
-    .platform-switch {
-      display: inline-flex;
-      align-items: center;
-      padding: 3px;
-      border-radius: 999px;
-      background: rgba(255, 255, 255, 0.06);
-      border: 1px solid var(--panel-border);
-      gap: 2px;
-      flex-shrink: 0;
-    }
-    .plat-btn {
+    .platform-select {
       appearance: none;
-      border: none;
-      background: transparent;
-      color: var(--text-dim);
-      padding: 5px 11px;
+      -webkit-appearance: none;
+      border: 1px solid rgba(255, 93, 115, 0.55);
+      background: linear-gradient(135deg, rgba(255, 93, 115, 0.24), rgba(235, 72, 108, 0.16));
+      color: #fff;
+      padding: 6px 28px 6px 12px;
       border-radius: 999px;
-      font-size: 12px;
+      font-size: 12.5px;
       font-weight: 600;
       cursor: pointer;
-      transition: all 0.2s ease;
-      white-space: nowrap;
+      outline: none;
+      transition: all 0.18s ease;
+      flex-shrink: 0;
+      background-image:
+        linear-gradient(45deg, transparent 50%, rgba(255, 255, 255, 0.85) 50%),
+        linear-gradient(135deg, rgba(255, 255, 255, 0.85) 50%, transparent 50%);
+      background-position: calc(100% - 14px) 52%, calc(100% - 9px) 52%;
+      background-size: 5px 5px, 5px 5px;
+      background-repeat: no-repeat;
     }
-    .plat-btn:hover { color: var(--text); }
-    .plat-btn.active[data-platform="netease"] {
-      background: linear-gradient(135deg, rgba(255, 93, 115, 0.92), rgba(235, 72, 108, 0.85));
-      color: #fff;
-      box-shadow: 0 4px 12px rgba(255, 93, 115, 0.32);
+    .platform-select:hover { filter: brightness(1.12); }
+    .platform-select option {
+      background: #171e2f;
+      color: #eef2ff;
     }
-    .plat-btn.active[data-platform="qq"] {
-      background: linear-gradient(135deg, rgba(49, 194, 124, 0.92), rgba(32, 178, 132, 0.85));
-      color: #fff;
-      box-shadow: 0 4px 12px rgba(49, 194, 124, 0.32);
+    body.platform-qq .platform-select {
+      border-color: rgba(49, 194, 124, 0.6);
+      background-color: rgba(49, 194, 124, 0.2);
+      background-image:
+        linear-gradient(45deg, transparent 50%, rgba(255, 255, 255, 0.88) 50%),
+        linear-gradient(135deg, rgba(255, 255, 255, 0.88) 50%, transparent 50%);
+    }
+    body.platform-apple .platform-select {
+      border-color: rgba(250, 45, 72, 0.65);
+      background-color: rgba(250, 45, 72, 0.22);
+      background-image:
+        linear-gradient(45deg, transparent 50%, rgba(255, 255, 255, 0.88) 50%),
+        linear-gradient(135deg, rgba(255, 255, 255, 0.88) 50%, transparent 50%);
+    }
+    body.platform-apple .brand-dot {
+      background: linear-gradient(135deg, #fa2d48, #ff6b81);
+      box-shadow: 0 6px 18px rgba(250, 45, 72, 0.36);
+    }
+    body.platform-apple .chip-btn.primary {
+      background: linear-gradient(135deg, rgba(250, 45, 72, 0.94), rgba(242, 65, 98, 0.88));
+      border-color: rgba(255, 112, 134, 0.5);
+      box-shadow: 0 6px 18px rgba(250, 45, 72, 0.28);
+    }
+    body.platform-apple .song-row.playing {
+      background: linear-gradient(90deg, rgba(250, 45, 72, 0.24), rgba(255, 110, 145, 0.12));
+      border-color: rgba(250, 45, 72, 0.44);
+    }
+    body.platform-apple .lyric-line.active {
+      text-shadow: 0 4px 24px rgba(250, 45, 72, 0.38);
+    }
+    body.platform-apple .ambient-mesh {
+      background:
+        radial-gradient(60% 55% at 18% 12%, rgba(250, 45, 72, 0.24), transparent 68%),
+        radial-gradient(55% 60% at 86% 24%, rgba(255, 108, 138, 0.20), transparent 70%),
+        radial-gradient(60% 50% at 50% 95%, rgba(188, 92, 240, 0.16), transparent 70%),
+        linear-gradient(180deg, rgba(10, 14, 22, 0.35), rgba(10, 14, 22, 0.82) 70%, rgba(9, 12, 19, 0.96));
     }
     body.platform-qq .brand-dot {
       background: linear-gradient(135deg, #31c27c, #27b1d8);
@@ -890,6 +919,48 @@
       padding: 8px;
       object-fit: contain;
     }
+    .apple-login-stage {
+      display: none;
+      flex-direction: column;
+      gap: 10px;
+      padding: 14px;
+      border-radius: 16px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 255, 255, 0.09);
+    }
+    .apple-login-stage.show { display: flex; }
+    .apple-field-input {
+      width: 100%;
+      border-radius: 11px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: rgba(8, 12, 20, 0.72);
+      color: var(--text);
+      padding: 9px 12px;
+      font-size: 13px;
+      outline: none;
+    }
+    .apple-field-input:focus {
+      border-color: rgba(250, 45, 72, 0.65);
+    }
+    .apple-status-box {
+      font-size: 12.5px;
+      line-height: 1.5;
+      color: var(--text-dim);
+      padding: 8px 10px;
+      border-radius: 10px;
+      background: rgba(255, 255, 255, 0.03);
+    }
+    .apple-status-box.ok { color: #7ef2ba; background: rgba(49, 194, 124, 0.12); }
+    .apple-status-box.warn { color: #ffd188; background: rgba(255, 190, 82, 0.12); }
+    .apple-status-box.err { color: #ff98a8; background: rgba(250, 45, 72, 0.14); }
+    .apple-2fa-row {
+      display: none;
+      flex-direction: column;
+      gap: 8px;
+      padding-top: 4px;
+      border-top: 1px dashed rgba(255, 255, 255, 0.12);
+    }
+    .apple-2fa-row.show { display: flex; }
     .cookie-area {
       width: 100%;
       min-height: 76px;
@@ -1137,17 +1208,7 @@
         gap: 8px;
         flex-shrink: 1;
       }
-      .top-actions .platform-switch {
-        grid-column: 1 / -1;
-        width: 100%;
-        display: grid;
-        grid-template-columns: 1fr 1fr;
-      }
-      .top-actions .plat-btn {
-        width: 100%;
-        text-align: center;
-        padding: 6px 8px;
-      }
+      .top-actions .platform-select,
       .top-actions .quality-select,
       .top-actions .chip-btn {
         width: 100%;
@@ -1159,8 +1220,12 @@
         overflow: hidden;
         text-overflow: ellipsis;
       }
+      .top-actions .platform-select,
       .top-actions .quality-select {
-        padding: 7px 24px 7px 12px;
+        padding: 7px 26px 7px 12px;
+      }
+      .top-actions #btnLogin {
+        grid-column: 1 / -1;
       }
       .sync-banner {
         flex-wrap: wrap;
@@ -1211,10 +1276,11 @@
         </div>
       </div>
       <div class="top-actions">
-        <div id="platformSwitch" class="platform-switch" role="tablist" aria-label="音乐平台切换">
-          <button class="plat-btn active" data-platform="netease" type="button">网易云</button>
-          <button class="plat-btn" data-platform="qq" type="button">QQ音乐</button>
-        </div>
+        <select id="platformSwitch" class="platform-select" aria-label="音乐平台切换" title="切换音乐平台">
+          <option value="netease">网易云音乐</option>
+          <option value="qq">QQ音乐</option>
+          <option value="apple">Apple Music</option>
+        </select>
         <select id="qualitySelect" class="quality-select" title="首选音质（无权限或无音源时自动取当前最高可用音质）">
           <option value="jymaster">超清母带</option>
           <option value="hires">Hi-Res</option>
@@ -1374,12 +1440,28 @@
         <button id="btnCloseLogin" class="mini-btn" type="button">关闭</button>
       </div>
       <div id="accountSummary" style="font-size:13px;color:var(--text-dim);">登录后可听 VIP 完整曲库、拉取每日推荐、私人漫游与个人歌单。</div>
-      <div class="qr-stage">
+      <div id="qrStage" class="qr-stage">
         <img id="qrImg" class="qr-img" alt="登录二维码" />
         <div id="qrStatus" style="font-size:13px;color:var(--text-dim);">正在生成二维码…</div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;">
           <button id="btnRefreshQr" class="chip-btn" type="button">刷新二维码</button>
           <button id="btnSyncLinkParser" class="chip-btn" type="button" style="display:none;" title="从链接解析插件立即同步最新保活 Cookie">从链接解析同步 Cookie</button>
+        </div>
+      </div>
+      <div id="appleLoginStage" class="apple-login-stage">
+        <div id="appleEngineStatus" class="apple-status-box">原生无损引擎准备中…</div>
+        <input id="appleUsername" class="apple-field-input" type="email" autocomplete="username" placeholder="Apple ID 邮箱（仅发往本机，不保存密码）" />
+        <input id="applePassword" class="apple-field-input" type="password" autocomplete="current-password" placeholder="Apple ID 密码（仅用于本次授权与双重验证）" />
+        <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;">
+          <button id="btnAppleWake" class="mini-btn" type="button" style="display:none;">唤醒已有会话</button>
+          <button id="btnAppleStartLogin" class="chip-btn primary" type="button">登录并获取验证码</button>
+        </div>
+        <div id="apple2faRow" class="apple-2fa-row">
+          <div style="font-size:12.5px;color:#ffd188;">请在你的苹果设备上查看 6 位双重验证码，60 秒内填入并提交：</div>
+          <div style="display:flex;gap:8px;">
+            <input id="apple2faCode" class="apple-field-input" type="text" inputmode="numeric" maxlength="6" placeholder="输入 6 位双重验证码" style="letter-spacing:4px;text-align:center;font-weight:700;" />
+            <button id="btnAppleSubmit2fa" class="chip-btn primary" type="button" style="flex-shrink:0;">提交验证码</button>
+          </div>
         </div>
       </div>
       <details style="font-size:12.5px;color:var(--text-dim);">
@@ -1561,10 +1643,34 @@
           { value: 'standard', label: '流畅音质' },
         ],
       },
+      apple: {
+        label: 'Apple Music',
+        short: 'Apple',
+        loginBtn: 'Apple 登录',
+        fmTitle: '✦ 资料库漫游',
+        fmSub: 'Apple Music 个人资料库与热门续播',
+        dailyTitle: '☀ 最近常听',
+        dailySub: '个人最近播放与热榜精选',
+        searchPlaceholder: '搜索 Apple Music 歌名、歌手或专辑…',
+        playlistHeader: '我的 Apple Music 资料库歌单 & 精选歌单',
+        cookieSummary: '或者直接粘贴网页版 media-user-token（用于同步歌单与歌词）',
+        cookiePlaceholder: '粘贴 music.apple.com 的 media-user-token（可与原生无损引擎同时生效）',
+        qualities: [
+          { value: 'hires', label: '高解析度无损 · 24bit/192kHz' },
+          { value: 'lossless', label: '无损 · 24bit/48kHz' },
+          { value: 'exhigh', label: '高质量 · AAC 256kbps' },
+        ],
+      },
     };
 
+    function normPlatKey(p) {
+      if (p === 'qq') return 'qq';
+      if (p === 'apple') return 'apple';
+      return 'netease';
+    }
+
     function getPlatMeta(p) {
-      return PLATFORM_META[p === 'qq' ? 'qq' : 'netease'];
+      return PLATFORM_META[normPlatKey(p)];
     }
 
     function getQualityLabelForPlatform(plat, lv) {
@@ -1578,12 +1684,12 @@
         atmos_2: '臻品全景声',
         atmos_51: '臻品音质',
         jyeffect: '高清环绕声',
-        hires: 'Hi-Res',
-        lossless: 'SQ 无损',
-        exhigh: plat === 'qq' ? 'HQ 高品质' : '极高音质',
-        higher: plat === 'qq' ? '标准音质' : '较高音质',
-        standard: plat === 'qq' ? '流畅音质' : '标准音质',
-        trial: '试听片段',
+        hires: plat === 'apple' ? '高解析度无损' : 'Hi-Res',
+        lossless: plat === 'apple' ? '无损 ALAC' : 'SQ 无损',
+        exhigh: plat === 'qq' ? 'HQ 高品质' : (plat === 'apple' ? '高质量 AAC' : '极高音质'),
+        higher: plat === 'qq' ? '标准音质' : (plat === 'apple' ? '高质量 AAC' : '较高音质'),
+        standard: plat === 'qq' ? '流畅音质' : (plat === 'apple' ? '高质量 AAC' : '标准音质'),
+        trial: plat === 'apple' ? '预览试听' : '试听片段',
         outer: '标准',
       };
       return fallback[lv] || lv || '';
@@ -1591,7 +1697,7 @@
 
     let renderedQualityPlatform = '';
     function renderQualityOptions(plat, serverOptions = null) {
-      const p = plat === 'qq' ? 'qq' : 'netease';
+      const p = normPlatKey(plat);
       const opts = Array.isArray(serverOptions) && serverOptions.length
         ? serverOptions
         : getPlatMeta(p).qualities;
@@ -1616,9 +1722,10 @@
     }
 
     function syncPlatformUI(plat) {
-      const p = plat === 'qq' ? 'qq' : 'netease';
+      const p = normPlatKey(plat);
       const meta = getPlatMeta(p);
       document.body.classList.toggle('platform-qq', p === 'qq');
+      document.body.classList.toggle('platform-apple', p === 'apple');
       document.title = `一起听歌 · ${meta.label}`;
       brandTitle.textContent = `一起听歌 · ${meta.label}`;
       searchInput.placeholder = meta.searchPlaceholder;
@@ -1629,9 +1736,9 @@
       if (document.getElementById('playlistTracks').style.display === 'none') {
         document.getElementById('playlistHeader').textContent = meta.playlistHeader;
       }
-      platformSwitch.querySelectorAll('.plat-btn').forEach((b) => {
-        b.classList.toggle('active', b.dataset.platform === p);
-      });
+      if (platformSwitch.value !== p) {
+        platformSwitch.value = p;
+      }
     }
 
     const MODE_ICON = { sequence: '⇄', repeat_one: '🔂', shuffle: '🔀' };
@@ -1687,7 +1794,7 @@
       state = nextState;
       if (!state) return;
 
-      const nextPlatform = state.platform === 'qq' ? 'qq' : 'netease';
+      const nextPlatform = normPlatKey(state.platform);
       const platformChanged = nextPlatform !== activePlatform || eventType === 'platform_change';
       activePlatform = nextPlatform;
       const pMeta = getPlatMeta(activePlatform);
@@ -1778,7 +1885,9 @@
         audio.removeAttribute('src');
         vinylWrap.classList.remove('playing');
         btnPlayPause.textContent = '▶';
-        trackTitle.textContent = activePlatform === 'qq' ? '挑一首歌，或者打开猜你喜欢' : '挑一首歌，或者开启私人漫游';
+        trackTitle.textContent = activePlatform === 'qq'
+          ? '挑一首歌，或者打开猜你喜欢'
+          : (activePlatform === 'apple' ? '挑一首歌，或者开启资料库漫游' : '挑一首歌，或者开启私人漫游');
         trackArtist.textContent = `${pMeta.label}搜歌 · 推荐 · 歌单 · 实时歌词同步`;
         trackAlbum.textContent = '未在播放';
         qualityBadge.textContent = '待播';
@@ -2097,10 +2206,8 @@
       await api('/api/control/mode', 'POST', { auto_recommend: next });
       showToast(next ? '已开启自动推荐续播' : '已关闭自动推荐续播');
     });
-    platformSwitch.addEventListener('click', async (ev) => {
-      const btn = ev.target.closest('.plat-btn');
-      if (!btn) return;
-      const target = btn.dataset.platform;
+    platformSwitch.addEventListener('change', async () => {
+      const target = platformSwitch.value;
       if (!target || target === activePlatform) return;
       const targetMeta = getPlatMeta(target);
       showToast(`正在切换到 ${targetMeta.label}…`);
@@ -2109,6 +2216,7 @@
         if (!res.ok) throw new Error(res.error || '切换平台失败');
         showToast(`已切换到 ${res.platform_label}（下次打开默认进入此平台）`);
       } catch (err) {
+        platformSwitch.value = activePlatform;
         showToast('切换平台失败：' + err.message);
       }
     });
@@ -2529,11 +2637,79 @@
     // ================= 扫码 & Cookie 登录 =================
 
     const loginModal = document.getElementById('loginModal');
+    let applePollTimer = null;
     function closeLoginModal() {
       loginModal.classList.remove('show');
       clearInterval(qrTimer);
       qrTimer = null;
+      clearInterval(applePollTimer);
+      applePollTimer = null;
     }
+
+    function renderAppleAuthStatus(w) {
+      const box = document.getElementById('appleEngineStatus');
+      const row2fa = document.getElementById('apple2faRow');
+      const btnWake = document.getElementById('btnAppleWake');
+      if (!box) return;
+      const st = (w && w.state) || 'idle';
+      box.classList.remove('ok', 'warn', 'err');
+      if (w && w.daemon_ready) {
+        box.classList.add('ok');
+        const sfCode = String(
+          w.storefront
+          || (state && state.profile && state.profile.storefront)
+          || 'cn'
+        ).toUpperCase();
+        box.textContent = `● 原生无损引擎运行中（区服：${sfCode}${w.login_email_hint ? ' · ' + w.login_email_hint : ''}），支持高解析度无损 / 无损 / 高质量`;
+        if (row2fa) row2fa.classList.remove('show');
+        if (btnWake) btnWake.style.display = 'none';
+      } else if (st === 'waiting_2fa') {
+        box.classList.add('warn');
+        box.textContent = w.message || '苹果已发送 6 位双重验证码，请在下方输入并提交';
+        if (row2fa) row2fa.classList.add('show');
+        if (btnWake) btnWake.style.display = 'none';
+      } else if (st === 'logging_in') {
+        box.classList.add('warn');
+        box.textContent = w.message || '正在与苹果认证服务器通信，请稍候…';
+        if (btnWake) btnWake.style.display = 'none';
+      } else if (st === 'error') {
+        box.classList.add('err');
+        box.textContent = w.message || w.last_error || '登录失败，请检查账号密码或重试';
+        if (row2fa) row2fa.classList.remove('show');
+        if (btnWake) btnWake.style.display = w && w.has_saved_session ? 'inline-flex' : 'none';
+      } else {
+        box.textContent = (w && w.binary_ready === false)
+          ? '服务器缺少 Apple Wrapper 运行文件'
+          : (w && w.has_saved_session
+            ? '检测到本地已有授权会话，可点击「唤醒已有会话」或重新输入账号切换'
+            : '输入 Apple ID 与密码仅发往本机服务，不会保存明文密码；验证通过后即可解锁高解析度无损 / 无损 / 高质量完整播放');
+        if (row2fa) row2fa.classList.remove('show');
+        if (btnWake) btnWake.style.display = w && w.has_saved_session ? 'inline-flex' : 'none';
+      }
+    }
+
+    async function pollAppleAuthStatus(once = false) {
+      try {
+        const res = await api('/api/auth/apple/status');
+        renderAppleAuthStatus(res.wrapper);
+        if (res.wrapper && res.wrapper.daemon_ready) {
+          clearInterval(applePollTimer);
+          applePollTimer = null;
+          if (!once) {
+            showToast('Apple Music 原生无损引擎已连接 ♪');
+            document.getElementById('applePassword').value = '';
+            document.getElementById('apple2faCode').value = '';
+            closeLoginModal();
+            document.getElementById('playlistGrid').dataset.loaded = '';
+            loadDiscover();
+          }
+        } else if (res.wrapper && res.wrapper.state === 'error') {
+          clearInterval(applePollTimer);
+          applePollTimer = null;
+        }
+      } catch (_) {}
+    }
+
     async function startQrLogin() {
       clearInterval(qrTimer);
       const loginPlat = activePlatform;
@@ -2570,24 +2746,129 @@
 
     btnLogin.addEventListener('click', () => {
       const pMeta = getPlatMeta(activePlatform);
+      const isApple = activePlatform === 'apple';
       document.getElementById('loginModalTitle').textContent = `连接${pMeta.label}账号`;
       document.getElementById('cookieSummaryText').textContent = pMeta.cookieSummary;
       document.getElementById('cookieInput').placeholder = pMeta.cookiePlaceholder;
       document.getElementById('cookieInput').value = '';
+      const btnSaveCookieEl = document.getElementById('btnSaveCookie');
+      if (btnSaveCookieEl) {
+        btnSaveCookieEl.textContent = isApple ? '保存 Token' : '保存 Cookie';
+      }
+      document.getElementById('qrStage').style.display = isApple ? 'none' : 'flex';
+      document.getElementById('appleLoginStage').classList.toggle('show', isApple);
       loginModal.classList.add('show');
       const syncBtn = document.getElementById('btnSyncLinkParser');
       if (syncBtn) {
-        syncBtn.style.display = state && state.link_parser_sync_available ? 'inline-flex' : 'none';
+        syncBtn.style.display = (!isApple && state && state.link_parser_sync_available) ? 'inline-flex' : 'none';
       }
       if (state && state.logged_in && state.profile) {
         const srcHint = state.auth_source === 'link_parser' ? ' · 来自链接解析保活自动同步' : '';
-        document.getElementById('accountSummary').textContent = `当前已登录 ${pMeta.label}：${state.profile.nickname}（ID: ${state.profile.user_id}${srcHint}），扫码或保存新 Cookie 可切换账号。`;
+        document.getElementById('accountSummary').textContent = isApple
+          ? `当前已登录 ${state.profile.nickname}。`
+          : `当前已登录 ${pMeta.label}：${state.profile.nickname}（ID: ${state.profile.user_id}${srcHint}）。`;
       } else {
-        document.getElementById('accountSummary').textContent = activePlatform === 'qq'
-          ? '登录 QQ 音乐后可同步「我喜欢」、自建/收藏歌单、每日30首与绿钻无损曲库。'
-          : '登录网易云后可听 VIP 完整曲库、拉取每日推荐、私人漫游与个人歌单。';
+        document.getElementById('accountSummary').textContent = isApple
+          ? '通过本机原生无损引擎完成 Apple ID 授权后，即可播放 Apple Music 高解析度无损 / 无损 / 高质量曲库，并同步资料库歌单与歌词。'
+          : (activePlatform === 'qq'
+            ? '登录 QQ 音乐后可同步「我喜欢」、自建/收藏歌单、每日30首与绿钻无损曲库。'
+            : '登录网易云后可听 VIP 完整曲库、拉取每日推荐、私人漫游与个人歌单。');
       }
-      startQrLogin();
+      if (isApple) {
+        clearInterval(qrTimer);
+        qrTimer = null;
+        document.getElementById('applePassword').value = '';
+        document.getElementById('apple2faCode').value = '';
+        pollAppleAuthStatus(true);
+      } else {
+        startQrLogin();
+      }
+    });
+
+    document.getElementById('btnAppleStartLogin').addEventListener('click', async () => {
+      const u = document.getElementById('appleUsername').value.trim();
+      const p = document.getElementById('applePassword').value;
+      if (!u || !p) return showToast('请先输入 Apple ID 邮箱和密码');
+      const btn = document.getElementById('btnAppleStartLogin');
+      btn.disabled = true;
+      btn.textContent = '连接苹果认证中…';
+      try {
+        const res = await api('/api/auth/apple/login', 'POST', { username: u, password: p });
+        document.getElementById('applePassword').value = '';
+        renderAppleAuthStatus(res);
+        if (res.daemon_ready) {
+          showToast('Apple Music 原生无损引擎登录成功 ♪');
+          closeLoginModal();
+          document.getElementById('playlistGrid').dataset.loaded = '';
+          loadDiscover();
+        } else if (res.state === 'waiting_2fa') {
+          showToast('已触发双重验证，请输入设备收到的 6 位验证码');
+          document.getElementById('apple2faCode').focus();
+          clearInterval(applePollTimer);
+          applePollTimer = setInterval(() => pollAppleAuthStatus(false), 1800);
+        } else if (res.state === 'logging_in') {
+          clearInterval(applePollTimer);
+          applePollTimer = setInterval(() => pollAppleAuthStatus(false), 1500);
+        } else {
+          showToast(res.error || res.last_error || res.message || '登录未完成');
+        }
+      } catch (err) {
+        showToast('登录失败：' + err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '登录并获取验证码';
+      }
+    });
+
+    document.getElementById('btnAppleSubmit2fa').addEventListener('click', async () => {
+      const code = document.getElementById('apple2faCode').value.trim();
+      if (!/^\d{6}$/.test(code)) return showToast('请输入 6 位数字双重验证码');
+      const btn = document.getElementById('btnAppleSubmit2fa');
+      btn.disabled = true;
+      btn.textContent = '校验中…';
+      try {
+        const res = await api('/api/auth/apple/2fa', 'POST', { code });
+        renderAppleAuthStatus(res);
+        if (res.daemon_ready) {
+          clearInterval(applePollTimer);
+          applePollTimer = null;
+          document.getElementById('apple2faCode').value = '';
+          showToast('双重验证通过，原生无损引擎已就绪 ♪');
+          closeLoginModal();
+          document.getElementById('playlistGrid').dataset.loaded = '';
+          loadDiscover();
+        } else {
+          showToast(res.error || res.last_error || res.message || '验证码校验未完成');
+        }
+      } catch (err) {
+        showToast('提交验证码失败：' + err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '提交验证码';
+      }
+    });
+
+    document.getElementById('btnAppleWake').addEventListener('click', async () => {
+      const btn = document.getElementById('btnAppleWake');
+      btn.disabled = true;
+      btn.textContent = '唤醒中…';
+      try {
+        const res = await api('/api/auth/apple/start', 'POST', {});
+        renderAppleAuthStatus(res);
+        if (res.daemon_ready) {
+          showToast('Apple Music 原生无损引擎已唤醒 ♪');
+          closeLoginModal();
+          document.getElementById('playlistGrid').dataset.loaded = '';
+          loadDiscover();
+        } else {
+          showToast(res.error || res.message || '未能唤醒会话，请重新登录');
+        }
+      } catch (err) {
+        showToast('唤醒失败：' + err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '唤醒已有会话';
+      }
     });
     document.getElementById('btnCloseLogin').addEventListener('click', closeLoginModal);
     document.getElementById('btnRefreshQr').addEventListener('click', startQrLogin);
@@ -2620,7 +2901,7 @@
 
     document.getElementById('btnSaveCookie').addEventListener('click', async () => {
       const ck = document.getElementById('cookieInput').value.trim();
-      if (!ck) return showToast('请先粘贴 Cookie');
+      if (!ck) return showToast(activePlatform === 'apple' ? '请先粘贴 media-user-token' : '请先粘贴 Cookie');
       const pMeta = getPlatMeta(activePlatform);
       try {
         const res = await api('/api/auth/cookie', 'POST', { cookie: ck, platform: activePlatform });
@@ -2632,7 +2913,9 @@
         } else {
           showToast(activePlatform === 'qq'
             ? 'Cookie 无效或已过期，请检查是否包含 uin 与 qm_keyst'
-            : 'Cookie 无效或已过期，请检查是否包含 MUSIC_U');
+            : (activePlatform === 'apple'
+              ? 'media-user-token 无效或已过期，请从 music.apple.com 重新复制'
+              : 'Cookie 无效或已过期，请检查是否包含 MUSIC_U'));
         }
       } catch (err) { showToast(err.message); }
     });

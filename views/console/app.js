@@ -38,11 +38,16 @@
       ['higher', '标准音质 (higher)'],
       ['standard', '流畅音质 (standard)'],
     ],
+    apple: [
+      ['hires', '高解析度无损 · 24bit/192kHz (hires)'],
+      ['lossless', '无损 ALAC · 24bit/48kHz (lossless · 默认)'],
+      ['exhigh', '高质量 · AAC 256kbps (exhigh)'],
+    ],
   };
 
   function renderConsoleQualities(plat, selected) {
     const sel = document.getElementById('cfgQuality');
-    const opts = CONSOLE_QUALITY_OPTIONS[plat === 'qq' ? 'qq' : 'netease'];
+    const opts = CONSOLE_QUALITY_OPTIONS[plat] || CONSOLE_QUALITY_OPTIONS.netease;
     sel.innerHTML = opts.map(([v, label]) => `<option value="${v}">${label}</option>`).join('');
     sel.value = opts.some(([v]) => v === selected) ? selected : 'lossless';
   }
@@ -60,7 +65,7 @@
       const rt = d.room || {};
       document.getElementById('openPlayer').href = resolveBase(d) + '/';
       document.getElementById('stPort').textContent = String(d.web_port || 7230);
-      const platLabel = rt.platform_label || (rt.platform === 'qq' ? 'QQ音乐' : '网易云音乐');
+      const platLabel = rt.platform_label || (rt.platform === 'qq' ? 'QQ音乐' : (rt.platform === 'apple' ? 'Apple Music' : '网易云音乐'));
       document.getElementById('stLogin').textContent = rt.logged_in && rt.profile
         ? `${platLabel} · ${rt.profile.nickname} (${rt.profile.user_id})`
         : `${platLabel} · 未登录（打开网页扫码）`;

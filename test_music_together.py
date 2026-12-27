@@ -581,3 +581,115 @@ async def test_like_toggle_simi_persist_and_web_actor_nickname(tmp_path):
     assert room2.get_web_actor_name() == "测试QQ昵称"
     assert room2.recommend_source == "simi"
 
+
+@pytest.mark.asyncio
+async def test_apple_music_platform_and_ttml_parser(tmp_path: Path):
+    """验证 Apple Music 平台切换、TTML 歌词解析、HLS 选轨与真实公开曲库连通性。"""
+    from astrbot_plugin_music_together.apple_client import (
+        AppleMusicClient,
+        _pick_hls_variant,
+        parse_ttml_lyrics,
+    )
+
+    ttml = """<?xml version="1.0" encoding="UTF-8"?>
+    <tt xmlns="http://www.w3.org/ns/ttml">
+      <body><div>
+        <p begin="00:01.250" end="00:04.000"><span>故事的小黄花</span></p>
+        <p begin="00:04.500" end="00:08.000">从出生那年就飘着</p>
+      </div></body>
+    </tt>"""
+    parsed = parse_ttml_lyrics(ttml)
+    assert len(parsed) == 2
+    assert parsed[0]["time_ms"] == 1250 and parsed[0]["text"] == "故事的小黄花"
+    assert parsed[1]["time_ms"] == 4500
+
+    master_m3u8 = """#EXTM3U
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=268000,CODECS="mp4a.40.2",AUDIO="audio-stereo-256"
+aac_256.m3u8
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=1024000,CODECS="alac",AUDIO="audio-alac-stereo-44100-16"
+alac_44_16.m3u8
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=4800000,CODECS="alac",AUDIO="audio-alac-stereo-96000-24"
+alac_96_24.m3u8
+#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,URI="skd://itunes.apple.com/P123456789/s1/c23"
+"""
+    v_hi = _pick_hls_variant(master_m3u8, "https://cdn.example.com/a/master.m3u8", requested_level="hires")
+    assert v_hi["codecs"] == "alac" and v_hi["sample_rate"] == 96000 and v_hi["bit_depth"] == 24
+    assert v_hi["stream_url"].endswith("alac_96_24_m.mp4")
+    assert any(k.endswith("c23") for k in v_hi["keys"])
+
+    v_cd = _pick_hls_variant(master_m3u8, "https://cdn.example.com/a/master.m3u8", requested_level="lossless")
+    assert v_cd["codecs"] == "alac" and v_cd["sample_rate"] == 44100
+
+    room = MusicRoomService(data_dir=tmp_path, import_cookie_from_link_parser=False, default_platform="netease")
+    sw = await room.switch_platform("apple", actor="测试")
+    assert sw["ok"] is True and sw["platform"] == "apple" and sw["platform_label"] == "Apple Music"
+    snap = room.build_snapshot(include_lyrics=False)
+    assert snap["platform"] == "apple"
+    assert any(p["id"] == "apple" for p in snap["supported_platforms"])
+    assert isinstance(snap["apple_wrapper"]["binary_ready"], bool)
+
+    # 真实联网测试公开搜索与预览直链
+    am = AppleMusicClient(cache_dir=tmp_path / "am_cache")
+    try:
+        songs = await am.search_songs("晴天 周杰伦", limit=3)
+        assert len(songs) >= 1
+        assert songs[0]["platform"] == "apple" and songs[0]["id"]
+    finally:
+        await am.close()
+
+
+def test_apple_fastapi_routes_and_login_endpoints(tmp_path: Path):
+    """通过 FastAPI TestClient 验证 Apple 切换、状态查询与登录端点路由完整可用。"""
+    from fastapi.testclient import TestClient
+
+    from astrbot_plugin_music_together.main import MusicTogetherPlugin
+
+    class _DummyCtx:
+        pass
+
+    plugin = MusicTogetherPlugin.__new__(MusicTogetherPlugin)
+    plugin.context = _DummyCtx()
+    plugin.config = {"auth_enabled": False}
+    plugin.plugin_dir = Path(__file__).resolve().parent
+    plugin.player_html_path = plugin.plugin_dir / "web" / "player.html"
+    plugin.data_dir = tmp_path
+    plugin.web_port = 7230
+    plugin.web_host = "127.0.0.1"
+    plugin.public_base_url = ""
+    plugin.room = MusicRoomService(data_dir=tmp_path, import_cookie_from_link_parser=False, default_platform="netease")
+    app = plugin._create_fastapi_app()
+
+    with TestClient(app) as client:
+        r_html = client.get("/")
+        assert r_html.status_code == 200
+        assert '<option value="apple">Apple Music</option>' in r_html.text
+        assert "appleLoginStage" in r_html.text
+
+        r_sw = client.post("/api/platform", json={"platform": "apple"})
+        assert r_sw.status_code == 200
+        assert r_sw.json()["platform"] == "apple"
+
+        r_st = client.get("/api/auth/apple/status")
+        assert r_st.status_code == 200
+        body = r_st.json()
+        assert body["ok"] is True
+        assert isinstance(body["wrapper"]["binary_ready"], bool)
+
+        # 空账密校验应返回明确错误而不是 500
+        r_bad = client.post("/api/auth/apple/login", json={"username": "", "password": ""})
+        assert r_bad.status_code == 200
+        assert r_bad.json()["ok"] is False
+
+        r_2fa_bad = client.post("/api/auth/apple/2fa", json={"code": "12"})
+        assert r_2fa_bad.status_code == 200
+        assert r_2fa_bad.json()["ok"] is False
+
+    from astrbot_plugin_music_together.apple_client import normalize_apple_storefront
+
+    assert normalize_apple_storefront("143480-2,31") == "tr"
+    assert normalize_apple_storefront("143465-19,29") == "cn"
+    assert normalize_apple_storefront("JP") == "jp"
+    assert normalize_apple_storefront("") == ""
+
+
+

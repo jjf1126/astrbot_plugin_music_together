@@ -107,14 +107,14 @@
   "default_platform": {
     "description": "默认音乐平台（切换平台后会自动记住上次使用的平台）",
     "type": "string",
-    "hint": "netease(网易云音乐) / qq(QQ音乐)；网页或工具切换平台后会自动更新，下次打开直接恢复上次使用的平台。",
+    "hint": "netease(网易云音乐) / qq(QQ音乐) / apple(Apple Music)；网页或工具切换平台后会自动更新，下次打开直接恢复上次使用的平台。",
     "default": "netease",
-    "options": ["netease", "qq"]
+    "options": ["netease", "qq", "apple"]
   },
   "default_quality": {
     "description": "默认首选音质级别（按平台自动映射，无权限或曲目不支持时自动降级取最高可用音质）",
     "type": "string",
-    "hint": "网易云支持 jymaster/sky/jyeffect/hires/lossless/exhigh/higher/standard；QQ音乐支持 master(臻品母带)/atmos_2(臻品全景声)/hires/lossless(SQ无损)/exhigh(HQ高品质)/higher(标准)/standard(流畅)。",
+    "hint": "网易云支持 jymaster/sky/jyeffect/hires/lossless/exhigh/higher/standard；QQ音乐支持 master(臻品母带)/atmos_2(臻品全景声)/hires/lossless(SQ无损)/exhigh(HQ高品质)/higher(标准)/standard(流畅)；Apple Music 支持 hires(高解析度无损 24bit/192kHz)/lossless(无损 ALAC 24bit/48kHz)/exhigh(高质量 AAC 256kbps)。",
     "default": "lossless",
     "options": ["jymaster", "master", "atmos_2", "sky", "jyeffect", "hires", "lossless", "exhigh", "higher", "standard"]
   },

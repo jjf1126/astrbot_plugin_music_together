@@ -11,6 +11,12 @@ from typing import Any
 
 from astrbot.api import logger
 
+from .apple_client import (
+    APPLE_QUALITY_LABELS,
+    APPLE_QUALITY_OPTIONS,
+    AppleMusicClient,
+    normalize_apple_quality,
+)
 from .netease_client import (
     QUALITY_LABELS,
     NeteaseClient,
@@ -23,10 +29,11 @@ from .qq_client import (
     normalize_qq_quality,
 )
 
-SUPPORTED_PLATFORMS: tuple[str, ...] = ("netease", "qq")
+SUPPORTED_PLATFORMS: tuple[str, ...] = ("netease", "qq", "apple")
 PLATFORM_LABELS: dict[str, str] = {
     "netease": "网易云音乐",
     "qq": "QQ音乐",
+    "apple": "Apple Music",
 }
 
 NETEASE_QUALITY_OPTIONS: tuple[tuple[str, str], ...] = (
@@ -43,6 +50,7 @@ NETEASE_QUALITY_OPTIONS: tuple[tuple[str, str], ...] = (
 PLATFORM_QUALITY_OPTIONS: dict[str, tuple[tuple[str, str], ...]] = {
     "netease": NETEASE_QUALITY_OPTIONS,
     "qq": QQ_QUALITY_OPTIONS,
+    "apple": APPLE_QUALITY_OPTIONS,
 }
 
 
@@ -54,6 +62,8 @@ def normalize_platform_quality(
     plat = normalize_platform(platform, default="netease")
     if plat == "qq":
         return normalize_qq_quality(level, default=default)
+    if plat == "apple":
+        return normalize_apple_quality(level, default=default)
     val = str(level or "").strip().lower()
     alias = {
         "master": "jymaster",
@@ -71,6 +81,8 @@ def get_quality_label(platform: str, level: str | None) -> str:
     lv = str(level or "").strip().lower()
     if plat == "qq":
         return QQ_QUALITY_LABELS.get(lv, QUALITY_LABELS.get(lv, lv))
+    if plat == "apple":
+        return APPLE_QUALITY_LABELS.get(lv, QUALITY_LABELS.get(lv, lv))
     return QUALITY_LABELS.get(lv, QQ_QUALITY_LABELS.get(lv, lv))
 
 
@@ -117,6 +129,8 @@ def normalize_platform(raw: str | None, default: str = "netease") -> str:
     val = str(raw or "").strip().lower()
     if val in ("qq", "qqmusic", "qq_music", "qq音乐"):
         return "qq"
+    if val in ("apple", "applemusic", "apple_music", "am", "apple music", "苹果音乐", "苹果"):
+        return "apple"
     if val in ("netease", "163", "wyy", "cloud", "netease_music", "网易云", "网易云音乐"):
         return "netease"
     return default
@@ -153,7 +167,7 @@ DEFAULT_CONTEXT_PROMPT_TEMPLATE = """<music_together_live_status>
 当前播放进度：{position} / {duration}（曲目ID：{track_id}）
 播放设置：自动推荐续播{auto_recommend_text} ｜ 模式：{play_mode} ｜ 队列共 {queue_total} 首
 最近操作：{last_action}
-{recent_actions_block}{upcoming_block}{lyrics_block}提示：你可以自然聊聊正在听的歌与当前唱到的歌词；如需切换平台(网易云/QQ音乐)、查完整歌词/歌单/搜歌/点歌/切歌/暂停或开启推荐漫游，请直接调用 music_together_* 工具。
+{recent_actions_block}{upcoming_block}{lyrics_block}提示：你可以自然聊聊正在听的歌与当前唱到的歌词；如需切换平台(网易云/QQ音乐/Apple Music)、查完整歌词/歌单/搜歌/点歌/切歌/暂停或开启推荐漫游，请直接调用 music_together_* 工具。
 </music_together_live_status>"""
 
 
@@ -184,6 +198,7 @@ class MusicRoomService:
         self.auth_files: dict[str, Path] = {
             "netease": self.data_dir / "netease_auth.json",
             "qq": self.data_dir / "qq_auth.json",
+            "apple": self.data_dir / "apple_auth.json",
         }
         self.auth_file = self.auth_files["netease"]
         self.state_file = self.data_dir / "room_state.json"
@@ -204,35 +219,41 @@ class MusicRoomService:
             self.data_dir.parent.parent / "config" / "astrbot_plugin_link_context_parser_config.json"
         )
         self._last_synced_link_mtime: float = 0.0
-        self._last_synced_link_fp: dict[str, str] = {"netease": "", "qq": ""}
-        self._auth_updated_at: dict[str, float] = {"netease": 0.0, "qq": 0.0}
-        self._auth_source: dict[str, str] = {"netease": "local", "qq": "local"}
+        self._last_synced_link_fp: dict[str, str] = {"netease": "", "qq": "", "apple": ""}
+        self._auth_updated_at: dict[str, float] = {"netease": 0.0, "qq": 0.0, "apple": 0.0}
+        self._auth_source: dict[str, str] = {"netease": "local", "qq": "local", "apple": "local"}
 
         self.platform: str = normalize_platform(default_platform, default="netease")
         self.platform_qualities: dict[str, str] = {
             "netease": normalize_platform_quality("netease", default_quality, default="lossless"),
             "qq": normalize_platform_quality("qq", default_quality, default="lossless"),
+            "apple": normalize_platform_quality("apple", default_quality, default="lossless"),
         }
         self.default_quality = self.platform_qualities[self.platform]
         self.clients: dict[str, Any] = {
             "netease": NeteaseClient(),
             "qq": QQMusicClient(),
+            "apple": AppleMusicClient(cache_dir=self.data_dir / "apple_audio_cache"),
         }
         self.profiles: dict[str, dict[str, Any] | None] = {
             "netease": None,
             "qq": None,
+            "apple": None,
         }
         self.logged_in_map: dict[str, bool] = {
             "netease": False,
             "qq": False,
+            "apple": False,
         }
         self.liked_ids_map: dict[str, set[str]] = {
             "netease": set(),
             "qq": set(),
+            "apple": set(),
         }
         self._liked_ids_synced_at: dict[str, float] = {
             "netease": 0.0,
             "qq": 0.0,
+            "apple": 0.0,
         }
 
         # 按平台独立维护的队列与历史状态（切换平台时自动保存与恢复）
@@ -811,7 +832,7 @@ class MusicRoomService:
         """在网易云音乐 / QQ音乐之间自由切换，并持久化为下次进入的默认平台。"""
         target = normalize_platform(platform, default="")
         if target not in SUPPORTED_PLATFORMS:
-            return {"ok": False, "error": f"不支持的音乐平台: {platform}（支持 netease / qq）"}
+            return {"ok": False, "error": f"不支持的音乐平台: {platform}（支持 netease / qq / apple）"}
 
         async with self._lock:
             if target == self.platform:
@@ -1087,6 +1108,11 @@ class MusicRoomService:
 
     async def logout(self, *, platform: str | None = None) -> dict[str, Any]:
         plat = normalize_platform(platform, default=self.platform) if platform else self.platform
+        if plat == "apple" and hasattr(self.clients[plat], "wrapper"):
+            try:
+                await self.clients[plat].wrapper.clear_session()
+            except Exception:
+                pass
         self.clients[plat].set_cookie("")
         self.logged_in_map[plat] = False
         self.profiles[plat] = None
@@ -1209,6 +1235,22 @@ class MusicRoomService:
             for p in SUPPORTED_PLATFORMS
         }
 
+        apple_client = self.clients.get("apple")
+        apple_wrapper_status = (
+            apple_client.wrapper.get_status()
+            if apple_client is not None and hasattr(apple_client, "wrapper")
+            else None
+        )
+        if isinstance(apple_wrapper_status, dict):
+            apple_sf = str(
+                (self.profiles.get("apple") or {}).get("storefront")
+                or getattr(apple_client, "storefront", "")
+                or apple_wrapper_status.get("storefront")
+                or "cn"
+            ).strip().lower()
+            if apple_sf:
+                apple_wrapper_status = {**apple_wrapper_status, "storefront": apple_sf}
+
         snap: dict[str, Any] = {
             "version": self._state_version,
             "queue_version": self._queue_version,
@@ -1220,6 +1262,7 @@ class MusicRoomService:
                 {"id": p, "label": PLATFORM_LABELS[p]} for p in SUPPORTED_PLATFORMS
             ],
             "accounts": accounts_summary,
+            "apple_wrapper": apple_wrapper_status,
             "logged_in": self.logged_in,
             "profile": self.profile,
             "current_index": self.current_index,

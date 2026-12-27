@@ -39,6 +39,7 @@ try:
     import uvicorn
     from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
     from fastapi.responses import (
+        FileResponse,
         HTMLResponse,
         JSONResponse,
         StreamingResponse,
@@ -81,8 +82,8 @@ def _const_eq(a: str, b: str) -> bool:
 @register(
     PLUGIN_NAME,
     "Alkaid",
-    "网易云/QQ音乐双平台一起听歌独立网页与同步工具：自由切换并记住上次平台、实时歌词滚动、搜歌选歌、每日推荐/私人漫游自动续播与 AI 实时感知切歌",
-    "1.2.0",
+    "网易云 / QQ音乐 / Apple Music 三平台一起听歌独立网页与同步工具：自由切换并记住上次平台、实时歌词滚动、搜歌选歌、每日推荐/私人漫游自动续播与 AI 实时感知切歌",
+    "1.3.0",
     "https://github.com/jjf1126/astrbot_plugin_music_together",
 )
 class MusicTogetherPlugin(Star):
@@ -943,7 +944,65 @@ class MusicTogetherPlugin(Star):
             plat = normalize_platform((body or {}).get("platform"), default=self.room.platform)
             return await self.room.logout(platform=plat)
 
-        # ---- 音频流代理（按平台自动设置 Referer，支持 Range 拖动进度条） ----
+        # ---- Apple Music 原生无损引擎登录与 2FA 校验（纯本地，不落盘密码） ----
+
+        @app.get("/api/auth/apple/status")
+        async def api_auth_apple_status():
+            client = self.room.get_client("apple")
+            w_status = client.wrapper.get_status() if hasattr(client, "wrapper") else {"binary_ready": False, "state": "idle"}
+            prof = self.room.profiles.get("apple")
+            sf = str((prof or {}).get("storefront") or getattr(client, "storefront", "") or w_status.get("storefront") or "cn").strip().lower()
+            if isinstance(w_status, dict) and sf:
+                w_status = {**w_status, "storefront": sf}
+            return {
+                "ok": True,
+                "logged_in": bool(self.room.logged_in_map.get("apple", False)),
+                "profile": prof,
+                "wrapper": w_status,
+            }
+
+        @app.post("/api/auth/apple/login")
+        async def api_auth_apple_login(request: Request):
+            body = await request.json()
+            username = str((body or {}).get("username") or "").strip()
+            password = str((body or {}).get("password") or "")
+            client = self.room.get_client("apple")
+            if not hasattr(client, "wrapper"):
+                return {"ok": False, "error": "当前版本未启用 Apple Music 原生引擎"}
+            res = await client.wrapper.start_login(username, password)
+            if res.get("daemon_ready"):
+                acc = await self.room.refresh_account(platform="apple", source="apple_wrapper")
+                res["logged_in"] = acc.get("logged_in", False)
+                res["profile"] = acc.get("profile")
+            return res
+
+        @app.post("/api/auth/apple/2fa")
+        async def api_auth_apple_2fa(request: Request):
+            body = await request.json()
+            code = str((body or {}).get("code") or "").strip()
+            client = self.room.get_client("apple")
+            if not hasattr(client, "wrapper"):
+                return {"ok": False, "error": "当前版本未启用 Apple Music 原生引擎"}
+            res = await client.wrapper.submit_2fa_code(code)
+            if res.get("daemon_ready"):
+                acc = await self.room.refresh_account(platform="apple", source="apple_wrapper")
+                res["logged_in"] = acc.get("logged_in", False)
+                res["profile"] = acc.get("profile")
+            return res
+
+        @app.post("/api/auth/apple/start")
+        async def api_auth_apple_start():
+            client = self.room.get_client("apple")
+            if not hasattr(client, "wrapper"):
+                return {"ok": False, "error": "当前版本未启用 Apple Music 原生引擎"}
+            res = await client.wrapper.start_existing_session()
+            if res.get("daemon_ready"):
+                acc = await self.room.refresh_account(platform="apple", source="apple_wrapper")
+                res["logged_in"] = acc.get("logged_in", False)
+                res["profile"] = acc.get("profile")
+            return res
+
+        # ---- 音频流代理（支持本地无损解密文件直出与上游 Range 拖动进度条） ----
 
         @app.get("/api/stream/{song_id}")
         async def api_stream(song_id: str, request: Request, quality: str = "", platform: str = ""):
@@ -955,8 +1014,14 @@ class MusicTogetherPlugin(Star):
             info = await client.get_song_url(song_id, level=req_level, auto_downgrade=True)
             if info.get("cookie_refreshed"):
                 self.room.persist_refreshed_platform_cookie(plat)
+            local_path = str(info.get("local_path") or "").strip()
+            if local_path:
+                lp = Path(local_path)
+                if lp.exists() and lp.is_file():
+                    mime = str(info.get("mime_type") or "audio/flac")
+                    return FileResponse(str(lp), media_type=mime, headers={"Accept-Ranges": "bytes"})
             audio_url = str(info.get("url") or "")
-            if not audio_url:
+            if not audio_url or audio_url.startswith("file://"):
                 raise HTTPException(
                     status_code=404,
                     detail=str(info.get("error") or "无法获取该歌曲音频地址"),
@@ -1079,7 +1144,7 @@ class MusicTogetherPlugin(Star):
 
     @filter.llm_tool(name="music_together_status")
     async def tool_music_status(self, event: AstrMessageEvent, include_full_lyrics: bool = False) -> str:
-        """查询当前「一起听歌」同步播放器（支持网易云音乐 / QQ音乐）的实时状态：当前平台、当前歌曲、精确播放进度、正在唱到的歌词、待播队列、自动推荐状态和听歌网页链接。
+        """查询当前「一起听歌」同步播放器（支持网易云音乐 / QQ音乐 / Apple Music）的实时状态：当前平台、当前歌曲、精确播放进度、正在唱到的歌词、待播队列、自动推荐状态和听歌网页链接。
 
         Args:
             include_full_lyrics(boolean): 是否返回整首歌的完整歌词文本（默认 false，仅返回当前进度前后歌词）
@@ -1091,11 +1156,11 @@ class MusicTogetherPlugin(Star):
         login_desc = (
             f"已登录{plat_label}：{snap['profile']['nickname']}"
             if snap.get("logged_in") and snap.get("profile")
-            else f"未登录{plat_label}（可在网页右上角扫码或粘贴 Cookie 登录）"
+            else f"未登录{plat_label}（可在网页右上角登录）"
         )
         lines = [
             f"一起听歌网页：{url}",
-            f"当前平台：{plat_label}（支持在网易云音乐 / QQ音乐间自由切换）",
+            f"当前平台：{plat_label}（支持在网易云音乐 / QQ音乐 / Apple Music 间自由切换）",
             f"账号状态：{login_desc} ｜ 网页在线端：{snap.get('online_clients', 0)}",
             f"播放模式：{snap.get('play_mode')} ｜ 首选音质：{snap.get('quality_label', snap.get('quality'))}（实际：{(snap.get('stream_meta') or {}).get('level_label') or (snap.get('stream_meta') or {}).get('level') or '-'}） ｜ 自动推荐续播：{'开启' if snap.get('auto_recommend') else '关闭'}（来源：{snap.get('recommend_source')}）",
         ]
@@ -1159,12 +1224,12 @@ class MusicTogetherPlugin(Star):
         limit: int = 8,
         platform: str = "",
     ) -> str:
-        """在当前平台（或指定平台：netease/qq）搜索歌曲，返回带歌曲 ID、歌手和专辑的候选列表，方便你挑选并调用 music_together_play 播放。
+        """在当前平台（或指定平台：netease/qq/apple）搜索歌曲，返回带歌曲 ID、歌手和专辑的候选列表，方便你挑选并调用 music_together_play 播放。
 
         Args:
             query(string): 搜索关键词（歌名、歌手名或歌词片段）
             limit(number): 返回条数，默认 8，最大 15
-            platform(string): 可选平台：netease（网易云）/ qq（QQ音乐）；留空默认使用当前激活平台
+            platform(string): 可选平台：netease（网易云）/ qq（QQ音乐）/ apple（Apple Music）；留空默认使用当前激活平台
         """
         plat = normalize_platform(platform, default=self.room.platform) if platform else self.room.platform
         plat_label = PLATFORM_LABELS.get(plat, plat)
@@ -1187,13 +1252,13 @@ class MusicTogetherPlugin(Star):
         mode: str = "now",
         platform: str = "",
     ) -> str:
-        """在「一起听歌」网页中点歌并实时同步给网页端播放。支持网易云音乐与 QQ 音乐；若传入 platform 会自动先切到该平台并记住。
+        """在「一起听歌」网页中点歌并实时同步给网页端播放。支持网易云音乐、QQ 音乐与 Apple Music；若传入 platform 会自动先切到该平台并记住。
 
         Args:
             query(string): 歌名或“歌名 歌手”，当未传 song_id 时自动搜索并选最匹配的歌曲
             song_id(string): 可选，歌曲 ID（从 music_together_search 获取）
             mode(string): 播放方式：now（立即切到这首播放，默认）/ next（插播到下一首）/ append（加入队列末尾）
-            platform(string): 可选平台：netease（网易云）/ qq（QQ音乐）；留空使用当前平台
+            platform(string): 可选平台：netease（网易云）/ qq（QQ音乐）/ apple（Apple Music）；留空使用当前平台
         """
         actor = self._resolve_bot_actor_name(event)
         if str(platform or "").strip():
@@ -1240,7 +1305,7 @@ class MusicTogetherPlugin(Star):
 
         Args:
             action(string): 操作类型：platform / play / pause / next / prev / play_index / seek / quality / play_mode / auto_recommend / remove / clear_queue
-            value(string): 可选参数：platform 时填 netease 或 qq；play_index 或 remove 时填队列索引（0起）；seek 时填秒数或 mm:ss；quality 填 jymaster/hires/lossless/exhigh/higher/standard；play_mode 填 sequence/repeat_one/shuffle；auto_recommend 填 on/off
+            value(string): 可选参数：platform 时填 netease / qq / apple；play_index 或 remove 时填队列索引（0起）；seek 时填秒数或 mm:ss；quality 填 jymaster/master/hires/lossless/exhigh/higher/standard；play_mode 填 sequence/repeat_one/shuffle；auto_recommend 填 on/off
         """
         act = str(action or "").strip().lower()
         val = str(value or "").strip().lower()
@@ -1295,6 +1360,8 @@ class MusicTogetherPlugin(Star):
             if not q:
                 if self.room.platform == "qq":
                     return "QQ音乐音质支持：master（臻品母带）、atmos_2（臻品全景声）、hires（Hi-Res）、lossless（SQ无损）、exhigh（HQ高品质）、higher（标准音质）、standard（流畅音质）。"
+                if self.room.platform == "apple":
+                    return "Apple Music 音质支持：hires（高解析度无损 · 24bit/192kHz）、lossless（无损 · 24bit/48kHz）、exhigh（高质量 · AAC 256kbps）。"
                 return "网易云音质支持：jymaster（超清母带）、sky（沉浸环绕声）、jyeffect（高清环绕声）、hires（Hi-Res）、lossless（SQ无损）、exhigh（极高）、higher（较高）、standard（标准）。"
             res = await self.room.set_modes(quality=q, actor=actor)
             self._persist_updates({"default_quality": q})
@@ -1330,7 +1397,7 @@ class MusicTogetherPlugin(Star):
         action: str = "fm",
         playlist_id: str = "",
     ) -> str:
-        """开启当前平台（网易云音乐 / QQ音乐）的自动推荐播放或操作个人歌单：私人漫游/猜你喜欢(fm)、每日推荐/每日30首(daily)、按当前歌相似漫游(simi)、追加几首推荐到队列(append)、列出歌单(list_playlists)或播放指定歌单(play_playlist)。
+        """开启当前平台（网易云音乐 / QQ音乐 / Apple Music）的自动推荐播放或操作个人歌单：私人漫游/猜你喜欢(fm)、每日推荐/每日30首(daily)、按当前歌相似漫游(simi)、追加几首推荐到队列(append)、列出歌单(list_playlists)或播放指定歌单(play_playlist)。
 
         Args:
             action(string): fm / daily / simi / append / list_playlists / play_playlist
@@ -1373,7 +1440,9 @@ class MusicTogetherPlugin(Star):
             return "\n".join(lines)
         if act == "play_playlist":
             pid = str(playlist_id or "").strip()
-            if not pid.isdigit():
+            if not pid:
+                return "请先通过 list_playlists 获取有效的 playlist_id。"
+            if self.room.platform != "apple" and not pid.isdigit():
                 return "请先通过 list_playlists 获取有效的数字 playlist_id。"
             res = await self.room.play_playlist_all(pid, actor=actor)
             if not res.get("ok"):
@@ -1517,23 +1586,39 @@ class MusicTogetherPlugin(Star):
                 logger.debug(f"[MusicTogether] 后台自动切歌守护异常: {exc}")
 
     async def _cookie_sync_loop(self):
-        """后台定期轮询链接解析插件配置变化，自动同步刷新后的保活 Cookie。"""
+        """后台定期轮询链接解析插件配置变化，并维护 Apple Music 原生无损引擎保活。"""
+        apple_keepalive_tick = 0
         while True:
             try:
                 await asyncio.sleep(60.0)
-                if not self.room.import_cookie_from_link_parser:
-                    continue
-                res = self.room.sync_cookies_from_link_parser()
-                synced = res.get("synced") or []
-                for plat in synced:
+                apple_keepalive_tick += 1
+
+                # 1) 同步链接解析插件刷新后的网易云 / QQ 音乐 Cookie
+                if self.room.import_cookie_from_link_parser:
+                    res = self.room.sync_cookies_from_link_parser()
+                    synced = res.get("synced") or []
+                    for plat in synced:
+                        try:
+                            await self.room.refresh_account(platform=plat)
+                            if plat == self.room.platform and self.room.current_track:
+                                async with self.room._lock:
+                                    await self.room._prepare_current_track_assets()
+                                await self.room.broadcast_state(event_type="state")
+                        except Exception as exc:
+                            logger.debug(f"[MusicTogether] 自动同步后刷新 {plat} 账号态失败: {exc}")
+
+                # 2) Apple Music 保活：若已保存登录态但 wrapper 守护意外退出则自动拉起；每 30 分钟轻触一次 storefront 保持会话活跃
+                apple_client = self.room.clients.get("apple")
+                if apple_client is not None and hasattr(apple_client, "wrapper"):
                     try:
-                        await self.room.refresh_account(platform=plat)
-                        if plat == self.room.platform and self.room.current_track:
-                            async with self.room._lock:
-                                await self.room._prepare_current_track_assets()
-                            await self.room.broadcast_state(event_type="state")
+                        w = apple_client.wrapper
+                        if w.has_saved_session() and not w.is_daemon_ready() and w.state not in ("logging_in", "waiting_2fa"):
+                            await w.start_existing_session()
+                            await self.room.refresh_account(platform="apple")
+                        elif apple_keepalive_tick % 30 == 0 and apple_client.has_login_cookie:
+                            await apple_client.get_account_status()
                     except Exception as exc:
-                        logger.debug(f"[MusicTogether] 自动同步后刷新 {plat} 账号态失败: {exc}")
+                        logger.debug(f"[MusicTogether] Apple Music 保活检测异常: {exc}")
             except asyncio.CancelledError:
                 return
             except Exception as exc:
