@@ -2063,7 +2063,7 @@ class MusicRoomService:
                 ]
                 if unheard:
                     self.current_index = random.choice(unheard)
-                elif self.auto_recommend and self.recommend_source in ("simi", "fm"):
+                elif self.auto_recommend:
                     seed_id = str((self.current_track or {}).get("id") or "")
                     rec = await self._fetch_auto_recommend_batch(seed_song_id=seed_id, limit=6)
                     if rec:

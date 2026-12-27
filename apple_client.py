@@ -16,6 +16,7 @@ import asyncio
 import html
 import json
 import os
+import random
 import re
 import shutil
 import socket
@@ -1207,6 +1208,14 @@ class AppleMusicClient:
         self._track_detail_cache: dict[str, dict[str, Any]] = {}
         self._url_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
         self._decrypt_locks: dict[str, asyncio.Lock] = {}
+        self._personal_station_ids: list[str] = []
+        self._personal_station_fetched_at: float = 0.0
+        self._personal_station_cursor: int = 0
+        self._personal_playlist_ids: list[str] = []
+        self._personal_playlist_cursor: int = 0
+        self._song_station_cache: dict[str, str] = {}
+        self._simi_artist_cache: dict[str, list[str]] = {}
+        self._simi_artist_cursor: dict[str, int] = {}
 
         default_wrapper_dir = Path(__file__).resolve().parent / "data" / "apple_wrapper"
         self.wrapper = AppleWrapperManager(wrapper_dir=wrapper_dir or default_wrapper_dir)
@@ -1248,6 +1257,10 @@ class AppleMusicClient:
     def set_cookie(self, raw_cookie: str) -> None:
         text = str(raw_cookie or "").strip()
         self._url_cache.clear()
+        self._personal_station_ids.clear()
+        self._personal_station_fetched_at = 0.0
+        self._personal_playlist_ids.clear()
+        self._song_station_cache.clear()
         if not text:
             self._media_user_token = ""
             return
@@ -1511,55 +1524,315 @@ class AppleMusicClient:
                     out.append(t)
         return out[:limit]
 
+    async def _discover_personal_recommendations(self, *, force_refresh: bool = False) -> tuple[list[str], list[str]]:
+        """从 /v1/me/recommendations 发现个人电台、发现电台、相似艺人电台与专属推荐歌单（缓存 30 分钟）。"""
+        now = time.time()
+        if (
+            not force_refresh
+            and (self._personal_station_ids or self._personal_playlist_ids)
+            and (now - self._personal_station_fetched_at) < 1800
+        ):
+            return list(self._personal_station_ids), list(self._personal_playlist_ids)
+        if not self._media_user_token:
+            return [], []
+
+        data = await self._api_get(
+            "/v1/me/recommendations",
+            params={"limit": 12, "l": "zh-Hans"},
+            require_user_token=True,
+        )
+        personal_stations: list[str] = []
+        discovery_stations: list[str] = []
+        other_stations: list[str] = []
+        pm_playlists: list[str] = []
+        other_playlists: list[str] = []
+        seen_st: set[str] = set()
+        seen_pl: set[str] = set()
+
+        for group in data.get("data") or []:
+            rels = ((group.get("relationships") or {}).get("contents") or {}).get("data") or []
+            for item in rels:
+                if not isinstance(item, dict):
+                    continue
+                rtype = str(item.get("type") or "").strip().lower()
+                rid = str(item.get("id") or "").strip()
+                if not rid:
+                    continue
+                if rtype == "stations" and rid not in seen_st:
+                    seen_st.add(rid)
+                    if rid.startswith("ra.u-"):
+                        personal_stations.append(rid)
+                    elif rid.startswith("ra.q-"):
+                        discovery_stations.append(rid)
+                    else:
+                        other_stations.append(rid)
+                elif rtype == "playlists" and rid not in seen_pl:
+                    seen_pl.add(rid)
+                    if rid.startswith("pl.pm-"):
+                        pm_playlists.append(rid)
+                    else:
+                        other_playlists.append(rid)
+
+        # 优先轮播个人电台(ra.u-*)与发现电台(ra.q-*)，再补充相似艺人电台
+        stations = personal_stations + discovery_stations + other_stations
+        playlists = pm_playlists + other_playlists
+        self._personal_station_ids = stations
+        self._personal_playlist_ids = playlists
+        self._personal_station_fetched_at = now
+        return list(stations), list(playlists)
+
+    async def _fetch_station_next_tracks(
+        self,
+        station_id: str,
+        *,
+        limit: int = 10,
+        source: str = "fm",
+    ) -> list[dict[str, Any]]:
+        """调用 Apple Music 官方动态电台接口 POST /v1/me/stations/next-tracks/{station_id}，每次返回新一批推荐曲目。"""
+        st_id = str(station_id or "").strip()
+        if not st_id or not self._media_user_token:
+            return []
+        status, data = await self._api_request(
+            "POST",
+            f"/v1/me/stations/next-tracks/{st_id}",
+            params={"l": "zh-Hans", "limit": max(1, min(15, int(limit or 10)))},
+            require_user_token=True,
+        )
+        if status >= 400 or not isinstance(data, dict):
+            return []
+        sf = self.storefront
+        out: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for raw in data.get("data") or []:
+            if not isinstance(raw, dict):
+                continue
+            t = normalize_apple_track(raw, source=source, storefront=sf)
+            tid = str(t.get("id") or "")
+            if tid and tid not in seen:
+                seen.add(tid)
+                self._track_detail_cache[tid] = t
+                out.append(t)
+        return out
+
+    async def _fetch_similar_artist_tracks(self, song_id: str, *, limit: int = 10) -> list[dict[str, Any]]:
+        """无登录态或单曲电台不可用时，按相似歌手接口轮换拉取多位相似艺人的热门歌。"""
+        sid = str(song_id or "").strip()
+        if not sid:
+            return []
+        sf = self.storefront
+        sim_artist_ids = list(self._simi_artist_cache.get(sid) or [])
+        if not sim_artist_ids:
+            song_data = await self._api_get(
+                f"/v1/catalog/{sf}/songs/{sid}",
+                params={"include": "artists", "l": "zh-Hans"},
+            )
+            song_rows = song_data.get("data") or []
+            song_raw = song_rows[0] if song_rows and isinstance(song_rows[0], dict) else {}
+            artists = (((song_raw.get("relationships") or {}).get("artists") or {}).get("data")) or []
+            artist_id = str(artists[0].get("id") or "").strip() if artists and isinstance(artists[0], dict) else ""
+            if artist_id:
+                sim_data = await self._api_get(
+                    f"/v1/catalog/{sf}/artists/{artist_id}/view/similar-artists",
+                    params={"limit": 12, "l": "zh-Hans"},
+                )
+                for ar in sim_data.get("data") or []:
+                    aid = str(ar.get("id") or "").strip() if isinstance(ar, dict) else ""
+                    if aid and aid != artist_id and aid not in sim_artist_ids:
+                        sim_artist_ids.append(aid)
+                if sim_artist_ids:
+                    random.shuffle(sim_artist_ids)
+                    self._simi_artist_cache[sid] = list(sim_artist_ids)
+
+        out: list[dict[str, Any]] = []
+        seen: set[str] = {sid}
+        if sim_artist_ids:
+            cursor = self._simi_artist_cursor.get(sid, 0)
+            batch_artists: list[str] = []
+            for i in range(min(3, len(sim_artist_ids))):
+                batch_artists.append(sim_artist_ids[(cursor + i) % len(sim_artist_ids)])
+            self._simi_artist_cursor[sid] = (cursor + len(batch_artists)) % len(sim_artist_ids)
+
+            for aid in batch_artists:
+                top_data = await self._api_get(
+                    f"/v1/catalog/{sf}/artists/{aid}/view/top-songs",
+                    params={"limit": 6, "l": "zh-Hans"},
+                )
+                rows = [r for r in (top_data.get("data") or []) if isinstance(r, dict)]
+                random.shuffle(rows)
+                picked_for_artist = 0
+                for raw in rows:
+                    t = normalize_apple_track(raw, source="simi", storefront=sf)
+                    tid = str(t.get("id") or "")
+                    if tid and tid not in seen:
+                        seen.add(tid)
+                        self._track_detail_cache[tid] = t
+                        out.append(t)
+                        picked_for_artist += 1
+                        if picked_for_artist >= 3:
+                            break
+        return out[:limit]
+
     async def get_daily_recommend(self) -> list[dict[str, Any]]:
-        """优先读取个人最近播放 / 资料库歌曲；未登录回退 Apple Music 热门榜。"""
+        """优先读取 Apple Music 为你推荐的专属歌单（Made for You）与个人电台；回退最近播放与热门榜。"""
+        sf = self.storefront
         if self._media_user_token:
+            stations, playlists = await self._discover_personal_recommendations()
+            out: list[dict[str, Any]] = []
+            seen: set[str] = set()
+
+            # 1) 优先从专属推荐歌单（pl.pm-*）中轮换抽取曲目，避免每次重复同一组
+            if playlists:
+                idx = self._personal_playlist_cursor % len(playlists)
+                self._personal_playlist_cursor += 1
+                chosen_pls = [playlists[idx]]
+                if len(playlists) > 1:
+                    chosen_pls.append(playlists[(idx + 1) % len(playlists)])
+                for pid in chosen_pls:
+                    pl_data = await self._api_get(
+                        f"/v1/catalog/{sf}/playlists/{pid}/tracks",
+                        params={"limit": 25, "l": "zh-Hans"},
+                        require_user_token=True,
+                    )
+                    rows = [r for r in (pl_data.get("data") or []) if isinstance(r, dict)]
+                    random.shuffle(rows)
+                    for raw in rows[:12]:
+                        t = normalize_apple_track(raw, source="daily", storefront=sf)
+                        tid = str(t.get("id") or "")
+                        if tid and tid not in seen:
+                            seen.add(tid)
+                            self._track_detail_cache[tid] = t
+                            out.append(t)
+
+            # 2) 补充几首个人/发现电台新曲
+            if stations and len(out) < 18:
+                st_tracks = await self._fetch_station_next_tracks(stations[0], limit=8, source="daily")
+                for t in st_tracks:
+                    tid = str(t.get("id") or "")
+                    if tid and tid not in seen:
+                        seen.add(tid)
+                        out.append(t)
+
+            if out:
+                random.shuffle(out)
+                return out[:25]
+
+            # 3) 回退最近播放
             data = await self._api_get(
                 "/v1/me/recent/played/tracks",
                 params={"types": "songs", "limit": 25, "l": "zh-Hans"},
                 require_user_token=True,
             )
-            out: list[dict[str, Any]] = []
             for raw in data.get("data") or []:
-                t = normalize_apple_track(raw, source="daily", storefront=self.storefront)
-                if t["id"]:
-                    self._track_detail_cache[t["id"]] = t
+                t = normalize_apple_track(raw, source="daily", storefront=sf)
+                tid = str(t.get("id") or "")
+                if tid and tid not in seen:
+                    seen.add(tid)
+                    self._track_detail_cache[tid] = t
                     out.append(t)
             if out:
+                random.shuffle(out)
                 return out
         return await self.get_personalized_new_songs(limit=20)
 
     async def get_personal_fm(self) -> list[dict[str, Any]]:
+        """优先调用 Apple Music 个人专属电台 / 发现电台动态续播接口，每次都返回新一批不重复曲目。"""
         if self._media_user_token:
-            data = await self._api_get(
+            stations, _ = await self._discover_personal_recommendations()
+            if stations:
+                # 在前 2 个核心电台（个人专属电台 + Discovery 发现电台）间轮换，丰富度最高
+                pool = stations[:2] if len(stations) >= 2 else stations
+                st_id = pool[self._personal_station_cursor % len(pool)]
+                self._personal_station_cursor += 1
+                tracks = await self._fetch_station_next_tracks(st_id, limit=10, source="fm")
+                if tracks:
+                    return tracks
+
+            # 回退：随机偏移分页读取个人资料库，避免永远只返回前 25 首
+            meta_data = await self._api_get(
                 "/v1/me/library/songs",
-                params={"limit": 25, "l": "zh-Hans"},
+                params={"limit": 25, "offset": 0, "l": "zh-Hans"},
                 require_user_token=True,
             )
+            total = int(((meta_data.get("meta") or {}).get("total")) or 0)
+            rows = list(meta_data.get("data") or [])
+            if total > 25:
+                rand_offset = random.randint(0, max(0, total - 25))
+                if rand_offset > 0:
+                    page_data = await self._api_get(
+                        "/v1/me/library/songs",
+                        params={"limit": 25, "offset": rand_offset, "l": "zh-Hans"},
+                        require_user_token=True,
+                    )
+                    if page_data.get("data"):
+                        rows = list(page_data.get("data") or [])
             out: list[dict[str, Any]] = []
-            for raw in data.get("data") or []:
+            for raw in rows:
                 t = normalize_apple_track(raw, source="fm", storefront=self.storefront)
                 if t["id"]:
                     self._track_detail_cache[t["id"]] = t
                     out.append(t)
             if out:
-                return out
+                random.shuffle(out)
+                return out[:15]
         return await self.get_personalized_new_songs(limit=12)
 
     async def get_similar_songs(self, song_id: str) -> list[dict[str, Any]]:
+        """优先调用 Apple Music 官方单曲电台（无限动态续播），其次用相似歌手热门曲轮换，最后兜底搜索同歌手曲目。"""
         sid = str(song_id or "").strip()
         if not sid:
             return []
+        sf = self.storefront
+        out: list[dict[str, Any]] = []
+        seen: set[str] = {sid}
+
+        # 1) 登录态：优先走 Apple Music 官方单曲电台 /v1/catalog/{sf}/songs/{sid}/station -> POST next-tracks
+        if self._media_user_token:
+            station_id = self._song_station_cache.get(sid, "")
+            if not station_id:
+                st_data = await self._api_get(
+                    f"/v1/catalog/{sf}/songs/{sid}/station",
+                    params={"l": "zh-Hans"},
+                    require_user_token=True,
+                )
+                st_rows = st_data.get("data") or []
+                if st_rows and isinstance(st_rows[0], dict):
+                    station_id = str(st_rows[0].get("id") or "").strip()
+                    if station_id:
+                        self._song_station_cache[sid] = station_id
+            if not station_id and sid.isdigit():
+                station_id = f"ra.{sid}"
+            if station_id:
+                st_tracks = await self._fetch_station_next_tracks(station_id, limit=10, source="simi")
+                for t in st_tracks:
+                    tid = str(t.get("id") or "")
+                    if tid and tid not in seen:
+                        seen.add(tid)
+                        out.append(t)
+                if len(out) >= 4:
+                    return out[:10]
+
+        # 2) 回退/补充：拉取相似歌手（similar-artists）的热门曲目，跨歌手漫游
+        sim_artist_tracks = await self._fetch_similar_artist_tracks(sid, limit=10)
+        for t in sim_artist_tracks:
+            tid = str(t.get("id") or "")
+            if tid and tid not in seen:
+                seen.add(tid)
+                out.append(t)
+        if out:
+            return out[:10]
+
+        # 3) 最终兜底：同歌手搜索并随机打散（不再永远截前 8 首）
         details = await self.get_song_detail([sid])
         track = details[0] if details else None
         if not track:
             return []
-        # 利用歌手名搜索同风格曲目作为相似漫游候选
         artist = str(track.get("artist") or "").split("/")[0].strip()
         if not artist:
             return []
-        found = await self.search_songs(artist, limit=12)
-        return [t for t in found if str(t.get("id")) != sid][:8]
+        found = await self.search_songs(artist, limit=25)
+        rest = [t for t in found if str(t.get("id")) != sid]
+        random.shuffle(rest)
+        return rest[:10]
 
     async def get_user_playlists(self, user_id: str, limit: int = 30) -> list[dict[str, Any]]:
         if not self._media_user_token:

@@ -692,4 +692,104 @@ def test_apple_fastapi_routes_and_login_endpoints(tmp_path: Path):
     assert normalize_apple_storefront("") == ""
 
 
+@pytest.mark.asyncio
+async def test_apple_music_dynamic_radio_and_similar_rotation(tmp_path: Path):
+    """验证 Apple Music 单曲电台/个人电台动态漫游与无登录态相似歌手回退，不再每次返回相同几首。"""
+    from astrbot_plugin_music_together.apple_client import AppleMusicClient
+
+    am = AppleMusicClient(
+        cookie="media-user-token=fake_token_abcdefghijklmnopqrstuvwxyz0123456789; storefront=tr",
+        cache_dir=tmp_path / "am_cache",
+    )
+
+    station_calls: list[str] = []
+
+    async def _fake_api_request(method: str, path: str, *, params=None, json_body=None, require_user_token=False, user_agent=""):
+        if method == "GET" and path == "/v1/me/recommendations":
+            return 200, {
+                "data": [
+                    {
+                        "id": "rec-stations",
+                        "relationships": {
+                            "contents": {
+                                "data": [
+                                    {"id": "ra.u-personal1", "type": "stations"},
+                                    {"id": "ra.q-discovery1", "type": "stations"},
+                                ]
+                            }
+                        },
+                    },
+                    {
+                        "id": "rec-playlists",
+                        "relationships": {
+                            "contents": {
+                                "data": [
+                                    {"id": "pl.pm-mix1", "type": "playlists"},
+                                    {"id": "pl.pm-mix2", "type": "playlists"},
+                                ]
+                            }
+                        },
+                    },
+                ]
+            }
+        if method == "GET" and path == "/v1/catalog/tr/songs/1729171454/station":
+            return 200, {"data": [{"id": "ra.1729171454", "type": "stations"}]}
+        if method == "POST" and path.startswith("/v1/me/stations/next-tracks/"):
+            st_id = path.rsplit("/", 1)[-1]
+            station_calls.append(st_id)
+            seq = len(station_calls)
+            return 200, {
+                "data": [
+                    {
+                        "id": f"{seq}01",
+                        "attributes": {"name": f"漫游曲{seq}-A", "artistName": f"歌手{seq}A", "durationInMillis": 200000},
+                    },
+                    {
+                        "id": f"{seq}02",
+                        "attributes": {"name": f"漫游曲{seq}-B", "artistName": f"歌手{seq}B", "durationInMillis": 210000},
+                    },
+                    {
+                        "id": f"{seq}03",
+                        "attributes": {"name": f"漫游曲{seq}-C", "artistName": f"歌手{seq}C", "durationInMillis": 220000},
+                    },
+                    {
+                        "id": f"{seq}04",
+                        "attributes": {"name": f"漫游曲{seq}-D", "artistName": f"歌手{seq}D", "durationInMillis": 230000},
+                    },
+                ]
+            }
+        if method == "GET" and "/playlists/pl.pm-" in path:
+            pid = path.split("/playlists/")[1].split("/")[0]
+            return 200, {
+                "data": [
+                    {"id": f"pl_{pid}_1", "attributes": {"name": f"{pid}曲1", "artistName": "歌手P1", "durationInMillis": 180000}},
+                    {"id": f"pl_{pid}_2", "attributes": {"name": f"{pid}曲2", "artistName": "歌手P2", "durationInMillis": 190000}},
+                ]
+            }
+        return 404, {}
+
+    am._api_request = AsyncMock(side_effect=_fake_api_request)
+
+    try:
+        # 1) 相似漫游连续拉两次：均命中单曲电台 ra.1729171454，且每次返回新曲
+        s1 = await am.get_similar_songs("1729171454")
+        s2 = await am.get_similar_songs("1729171454")
+        assert len(s1) == 4 and len(s2) == 4
+        assert {x["id"] for x in s1}.isdisjoint({x["id"] for x in s2})
+
+        # 2) 私人电台连续拉两次：在个人专属电台与发现电台之间轮换
+        fm1 = await am.get_personal_fm()
+        fm2 = await am.get_personal_fm()
+        assert len(fm1) == 4 and len(fm2) == 4
+        assert {x["id"] for x in fm1}.isdisjoint({x["id"] for x in fm2})
+        assert "ra.u-personal1" in station_calls and "ra.q-discovery1" in station_calls
+
+        # 3) 每日推荐：拉取 Made for You 专属歌单 + 电台补充
+        daily = await am.get_daily_recommend()
+        assert any(str(x["id"]).startswith("pl_pl.pm-") for x in daily)
+    finally:
+        await am.close()
+
+
+
 
