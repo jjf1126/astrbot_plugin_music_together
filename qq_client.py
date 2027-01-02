@@ -20,6 +20,7 @@ from .netease_client import (
     parse_lrc_lines,
     serialize_cookie_dict,
 )
+from .qq_qrc import decrypt_qrc_hex, parse_qrc_lines
 
 # QQ 音乐原生音质档位定义（按从高到低排列，用于前端展示与校验）
 QQ_QUALITY_OPTIONS: tuple[tuple[str, str], ...] = (
@@ -1449,6 +1450,50 @@ class QQMusicClient:
 
     # ================= 歌词与音频直链（支持自动音质降级 + VIP 试听兜底） =================
 
+    async def _fetch_qrc_lyrics(self, songmid: str, numeric_song_id: int = 0) -> tuple[list[dict[str, Any]], str, str]:
+        """调用 music.musichallSong.PlayLyricInfo.GetPlayLyricInfo 拉取 QQ 音乐 QRC 逐字歌词并解密。"""
+        param: dict[str, Any] = {
+            "songMID": songmid,
+            "qrc": 1,
+            "trans": 1,
+            "roma": 0,
+            "crypt": 1,
+            "lrc_t": 0,
+            "qrc_t": 0,
+            "trans_t": 0,
+            "roma_t": 0,
+        }
+        if numeric_song_id > 0:
+            param["songID"] = numeric_song_id
+        try:
+            res = await self.musicu_post(
+                {
+                    "req_1": {
+                        "module": "music.musichallSong.PlayLyricInfo",
+                        "method": "GetPlayLyricInfo",
+                        "param": param,
+                    }
+                }
+            )
+            data = ((res.get("req_1") or {}).get("data")) or {}
+            enc_lyric = str(data.get("lyric") or "").strip()
+            enc_trans = str(data.get("trans") or "").strip()
+            if not enc_lyric:
+                return [], "", ""
+            dec_qrc = decrypt_qrc_hex(enc_lyric)
+            dec_trans = ""
+            if enc_trans:
+                try:
+                    dec_trans = decrypt_qrc_hex(enc_trans)
+                except Exception:
+                    dec_trans = ""
+            lines = parse_qrc_lines(dec_qrc, dec_trans)
+            if lines:
+                return lines, dec_qrc, dec_trans
+        except Exception:
+            pass
+        return [], "", ""
+
     async def get_lyrics(self, song_id: str) -> dict[str, Any]:
         sid = str(song_id or "").strip()
         if not sid:
@@ -1457,36 +1502,55 @@ class QQMusicClient:
             return self._lyric_cache[sid]
 
         songmid = sid
-        if sid.isdigit():
-            details = await self.get_song_detail([sid])
-            if details and details[0].get("song_mid"):
-                songmid = str(details[0]["song_mid"])
+        numeric_id = int(sid) if sid.isdigit() else 0
+        cached = self._track_detail_cache.get(sid)
+        if isinstance(cached, dict):
+            if cached.get("song_mid"):
+                songmid = str(cached["song_mid"])
+            raw_num = str(cached.get("song_id") or "").strip()
+            if not numeric_id and raw_num.isdigit():
+                numeric_id = int(raw_num)
+        if sid.isdigit() or not numeric_id:
+            try:
+                details = await self.get_song_detail([sid])
+                if details:
+                    if details[0].get("song_mid"):
+                        songmid = str(details[0]["song_mid"])
+                    raw_num = str(details[0].get("song_id") or "").strip()
+                    if not numeric_id and raw_num.isdigit():
+                        numeric_id = int(raw_num)
+            except Exception:
+                pass
 
-        raw_lrc = ""
-        raw_tlyric = ""
-        try:
-            ldata = await self._c_get_json(
-                "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg",
-                {"songmid": songmid, "format": "json", "nobase64": "1"},
-            )
-            raw_lrc = str(ldata.get("lyric") or "")
-            raw_tlyric = str(ldata.get("trans") or "")
-            if raw_lrc and "[" not in raw_lrc and len(raw_lrc) > 20:
-                try:
-                    raw_lrc = base64.b64decode(raw_lrc).decode("utf-8", errors="ignore")
-                except Exception:
-                    pass
-            if raw_tlyric and "[" not in raw_tlyric and len(raw_tlyric) > 20:
-                try:
-                    raw_tlyric = base64.b64decode(raw_tlyric).decode("utf-8", errors="ignore")
-                except Exception:
-                    pass
-            raw_lrc = html.unescape(raw_lrc)
-            raw_tlyric = html.unescape(raw_tlyric)
-        except Exception:
-            pass
+        # 优先尝试 QQ 音乐原生 QRC 逐字歌词，失败或无逐字时回退标准逐行 LRC
+        lines, raw_qrc, raw_tlyric = await self._fetch_qrc_lyrics(songmid, numeric_song_id=numeric_id)
+        raw_lrc = raw_qrc
+        if not lines:
+            raw_lrc = ""
+            raw_tlyric = ""
+            try:
+                ldata = await self._c_get_json(
+                    "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg",
+                    {"songmid": songmid, "format": "json", "nobase64": "1"},
+                )
+                raw_lrc = str(ldata.get("lyric") or "")
+                raw_tlyric = str(ldata.get("trans") or "")
+                if raw_lrc and "[" not in raw_lrc and len(raw_lrc) > 20:
+                    try:
+                        raw_lrc = base64.b64decode(raw_lrc).decode("utf-8", errors="ignore")
+                    except Exception:
+                        pass
+                if raw_tlyric and "[" not in raw_tlyric and len(raw_tlyric) > 20:
+                    try:
+                        raw_tlyric = base64.b64decode(raw_tlyric).decode("utf-8", errors="ignore")
+                    except Exception:
+                        pass
+                raw_lrc = html.unescape(raw_lrc)
+                raw_tlyric = html.unescape(raw_tlyric)
+            except Exception:
+                pass
+            lines = parse_lrc_lines(raw_lrc, raw_tlyric)
 
-        lines = parse_lrc_lines(raw_lrc, raw_tlyric)
         # 过滤 QQ 音乐纯音乐提示语
         instrumental = False
         if not lines or (len(lines) <= 2 and any("纯音乐" in (x.get("text") or "") for x in lines)):

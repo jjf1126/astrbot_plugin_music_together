@@ -101,7 +101,7 @@
   "custom_context_prompt": {
     "description": "自定义听歌状态视角提示词模板（留空使用默认模板）",
     "type": "text",
-    "hint": "支持占位符：{status_label} {platform_label} {online_clients} {track_name} {track_artist} {track_album} {track_album_part} {track_id} {position} {duration} {auto_recommend_text} {play_mode} {queue_total} {last_action} {recent_actions} {upcoming} {lyrics} {lyric_before} {lyric_after} {bot_log_minutes}。留空时使用内置完整模板。",
+    "hint": "支持占位符：{status_label} {paused_at} {paused_at_datetime} {paused_duration} {platform_label} {online_clients} {track_name} {track_artist} {track_album} {track_album_part} {track_id} {position} {duration} {auto_recommend_text} {play_mode} {queue_total} {last_action} {recent_actions} {upcoming} {lyrics} {lyric_before} {lyric_after} {bot_log_minutes}。留空时使用内置完整模板。",
     "default": ""
   },
   "default_platform": {
@@ -136,5 +136,18 @@
     "type": "bool",
     "hint": "开启后数据存于 data/plugin_data/astrbot_plugin_music_together，更新插件不丢登录态。",
     "default": true
+  },
+  "audio_cache_ttl_hours": {
+    "description": "服务端音频缓存自动清理时长（小时）",
+    "type": "int",
+    "hint": "超过该时长未被播放的 Apple Music 音频缓存（flac/m4a 及对应 json）会在后台定期自动清理；0 表示不按时间清理，仅按数量上限保留。默认 24 小时。",
+    "default": 24,
+    "obvious_hint": true
+  },
+  "audio_cache_max_files": {
+    "description": "服务端音频缓存最多保留曲目数",
+    "type": "int",
+    "hint": "超出该数量时按最近访问时间自动清理最旧缓存；0 表示不限数量（仅按时长清理）。默认 24 首。",
+    "default": 24
   }
 }

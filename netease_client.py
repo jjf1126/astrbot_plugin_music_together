@@ -169,21 +169,119 @@ def serialize_cookie_dict(cookies: dict[str, str]) -> str:
     return "; ".join(f"{k}={v}" for k, v in cookies.items() if k and v is not None)
 
 
+def parse_yrc_lines(raw_yrc: str, raw_tlyric: str = "") -> list[dict[str, Any]]:
+    """解析网易云 YRC 逐字歌词，返回带精确 end_ms 与 words 的时间轴行列表。"""
+    if not raw_yrc or not raw_yrc.strip():
+        return []
+    line_re = re.compile(r"^\[(\d+),(\d+)\](.*)$")
+    word_re = re.compile(r"\((\d+),(\d+),\d+\)([^(]*)")
+
+    # 复用 LRC 翻译匹配
+    t_lines = parse_lrc_lines(raw_tlyric) if raw_tlyric else []
+    trans_map = {item["time_ms"]: item["text"] for item in t_lines}
+    trans_times = sorted(trans_map.keys())
+
+    def _find_trans(t_ms: int) -> str:
+        if t_ms in trans_map:
+            return trans_map[t_ms]
+        best = ""
+        best_diff = 400
+        for tt in trans_times:
+            diff = abs(tt - t_ms)
+            if diff <= best_diff:
+                best_diff = diff
+                best = trans_map[tt]
+            elif tt > t_ms + best_diff:
+                break
+        return best
+
+    lines: list[dict[str, Any]] = []
+    for raw_line in raw_yrc.splitlines():
+        s = raw_line.strip()
+        if not s or s.startswith("{"):
+            continue
+        m = line_re.match(s)
+        if not m:
+            continue
+        start_ms = int(m.group(1))
+        dur_ms = int(m.group(2))
+        body = m.group(3)
+        end_ms = start_ms + max(0, dur_ms)
+
+        words: list[dict[str, Any]] = []
+        text_parts: list[str] = []
+        for wm in word_re.finditer(body):
+            w_start = int(wm.group(1))
+            w_dur = int(wm.group(2))
+            w_txt = wm.group(3)
+            if not w_txt:
+                continue
+            text_parts.append(w_txt)
+            w_end = w_start + max(1, w_dur)
+            words.append(
+                {
+                    "start_ms": w_start,
+                    "end_ms": w_end,
+                    "start_sec": round(w_start / 1000.0, 3),
+                    "end_sec": round(w_end / 1000.0, 3),
+                    "text": w_txt,
+                }
+            )
+        full_text = "".join(text_parts).strip()
+        if not full_text:
+            continue
+        if words:
+            last_w_end = max(w["end_ms"] for w in words)
+            if last_w_end > end_ms:
+                end_ms = last_w_end
+        ttext = _find_trans(start_ms)
+        if ttext == full_text:
+            ttext = ""
+        row: dict[str, Any] = {
+            "time_ms": start_ms,
+            "time_sec": round(start_ms / 1000.0, 3),
+            "text": full_text,
+            "ttext": ttext,
+        }
+        if end_ms > start_ms:
+            row["end_ms"] = end_ms
+            row["end_sec"] = round(end_ms / 1000.0, 3)
+        if len(words) >= 2:
+            # 清理异常首字把整段前奏/间奏都包进自身时长的情况（例如赵雷《画》中 (154420,39560,0)我(193980,360,0)没）
+            first_w = words[0]
+            second_w = words[1]
+            if (first_w["end_ms"] - first_w["start_ms"]) > 5000 and second_w["start_ms"] > first_w["start_ms"] + 4000:
+                fixed_start = max(first_w["start_ms"], second_w["start_ms"] - 650)
+                first_w["start_ms"] = fixed_start
+                first_w["start_sec"] = round(fixed_start / 1000.0, 3)
+                if start_ms < fixed_start - 3000:
+                    start_ms = fixed_start
+            row["words"] = words
+        row["time_ms"] = start_ms
+        row["time_sec"] = round(start_ms / 1000.0, 3)
+        lines.append(row)
+    lines.sort(key=lambda x: x["time_ms"])
+    return lines
+
+
 def parse_lrc_lines(raw_lrc: str, raw_tlyric: str = "") -> list[dict[str, Any]]:
-    """解析 LRC 时间轴歌词与中文翻译，返回按时间升序排列的列表。"""
+    """解析 LRC 时间轴歌词与中文翻译，返回按时间升序排列的列表。
+
+    保留原 LRC 中空行时间戳作为上一句歌词的精确结束时间（end_ms / end_sec），
+    避免间奏或尾奏留白把上一句的进度染色无限拉长。
+    """
     ts_re = re.compile(r"\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?\]")
 
-    def _extract(raw: str) -> dict[int, str]:
+    def _extract(raw: str) -> tuple[dict[int, str], list[int]]:
         mapping: dict[int, str] = {}
+        blank_marks: list[int] = []
         if not raw:
-            return mapping
+            return mapping, blank_marks
         for line in raw.splitlines():
             matches = list(ts_re.finditer(line))
             if not matches:
                 continue
             body = ts_re.sub("", line).strip()
-            if not body:
-                continue
             for m in matches:
                 mins = int(m.group(1))
                 secs = int(m.group(2))
@@ -195,11 +293,14 @@ def parse_lrc_lines(raw_lrc: str, raw_tlyric: str = "") -> list[dict[str, Any]]:
                 else:
                     ms = int(frac[:3])
                 total_ms = (mins * 60 + secs) * 1000 + ms
-                mapping[total_ms] = body
-        return mapping
+                if body:
+                    mapping[total_ms] = body
+                else:
+                    blank_marks.append(total_ms)
+        return mapping, sorted(set(blank_marks))
 
-    main_map = _extract(raw_lrc)
-    trans_map = _extract(raw_tlyric)
+    main_map, blank_marks = _extract(raw_lrc)
+    trans_map, _ = _extract(raw_tlyric)
     trans_times = sorted(trans_map.keys())
 
     def _find_trans(t_ms: int) -> str:
@@ -216,20 +317,27 @@ def parse_lrc_lines(raw_lrc: str, raw_tlyric: str = "") -> list[dict[str, Any]]:
                 break
         return best
 
+    sorted_times = sorted(main_map.keys())
     lines: list[dict[str, Any]] = []
-    for t_ms in sorted(main_map.keys()):
+    for idx_t, t_ms in enumerate(sorted_times):
         text = main_map[t_ms]
         ttext = _find_trans(t_ms)
         if ttext == text:
             ttext = ""
-        lines.append(
-            {
-                "time_ms": t_ms,
-                "time_sec": round(t_ms / 1000.0, 3),
-                "text": text,
-                "ttext": ttext,
-            }
-        )
+        row: dict[str, Any] = {
+            "time_ms": t_ms,
+            "time_sec": round(t_ms / 1000.0, 3),
+            "text": text,
+            "ttext": ttext,
+        }
+        next_t_ms = sorted_times[idx_t + 1] if idx_t + 1 < len(sorted_times) else None
+        # 若本句之后、下一句之前存在空时间戳行，则将其作为本句的显式结束时间
+        for bm in blank_marks:
+            if bm > t_ms + 300 and (next_t_ms is None or bm < next_t_ms):
+                row["end_ms"] = bm
+                row["end_sec"] = round(bm / 1000.0, 3)
+                break
+        lines.append(row)
     return lines
 
 
@@ -782,19 +890,37 @@ class NeteaseClient:
             return {"song_id": sid, "lines": [], "raw_lrc": "", "raw_tlyric": ""}
         if sid in self._lyric_cache:
             return self._lyric_cache[sid]
-        res, _ = await self.weapi_post(
-            "song/lyric",
-            {"id": int(sid), "lv": -1, "kv": -1, "tv": -1, "rv": -1},
-        )
+        res: dict[str, Any] = {}
+        try:
+            res = await self.eapi_post(
+                "/api/song/lyric/v1",
+                {"id": int(sid), "cp": False, "tv": 0, "lv": 0, "rv": 0, "kv": 0, "yv": 0, "ytv": 0, "yrv": 0},
+            )
+        except Exception:
+            res = {}
+        if not res or (not (res.get("yrc") or {}).get("lyric") and not (res.get("lrc") or {}).get("lyric")):
+            res, _ = await self.weapi_post(
+                "song/lyric/new",
+                {"id": int(sid), "cp": False, "tv": 0, "lv": 0, "rv": 0, "kv": 0, "yv": 0, "ytv": 0, "yrv": 0},
+            )
+        if not res or (not (res.get("lrc") or {}).get("lyric") and not (res.get("yrc") or {}).get("lyric")):
+            res, _ = await self.weapi_post(
+                "song/lyric",
+                {"id": int(sid), "lv": -1, "kv": -1, "tv": -1, "rv": -1},
+            )
         raw_lrc = str((res.get("lrc") or {}).get("lyric") or "")
         raw_tlyric = str((res.get("tlyric") or {}).get("lyric") or "")
-        lines = parse_lrc_lines(raw_lrc, raw_tlyric)
+        raw_yrc = str((res.get("yrc") or {}).get("lyric") or "")
+        raw_ytlrc = str((res.get("ytlrc") or {}).get("lyric") or "")
+        lines = parse_yrc_lines(raw_yrc, raw_ytlrc or raw_tlyric) if raw_yrc else []
+        if not lines:
+            lines = parse_lrc_lines(raw_lrc, raw_tlyric)
         payload = {
             "song_id": sid,
             "lines": lines,
             "raw_lrc": raw_lrc,
             "raw_tlyric": raw_tlyric,
-            "instrumental": bool(res.get("nolyric")) or (not lines and not raw_lrc.strip()),
+            "instrumental": bool(res.get("nolyric")) or (not lines and not raw_lrc.strip() and not raw_yrc.strip()),
         }
         if len(self._lyric_cache) > 120:
             self._lyric_cache.clear()

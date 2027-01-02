@@ -169,13 +169,23 @@
           <label for="cfgLyricAfter">听歌视角当前歌词向后句数</label>
           <input id="cfgLyricAfter" type="number" min="0" max="30" />
         </div>
+        <div class="field">
+          <label for="cfgAudioCacheTtl">服务端音频缓存自动清理（小时，0=不按时间）</label>
+          <input id="cfgAudioCacheTtl" type="number" min="0" max="8760" />
+        </div>
+        <div class="field">
+          <label for="cfgAudioCacheMax">服务端音频缓存最多保留（首，0=不限数量）</label>
+          <input id="cfgAudioCacheMax" type="number" min="0" max="500" />
+        </div>
       </div>
+      <div id="cfgAudioCacheSummary" class="sub">当前音频缓存：读取中…</div>
       <div class="field">
         <label for="cfgCustomPrompt">自定义听歌状态视角提示词模板（留空使用内置默认模板）</label>
         <textarea id="cfgCustomPrompt" rows="6" style="width:100%;padding:10px 11px;border-radius:10px;border:1px solid rgba(255,255,255,0.14);background:#0d121d;color:#fff;font-size:12.5px;font-family:monospace;resize:vertical;" placeholder="留空使用默认模板；支持 {status_label} {platform_label} {track_name} {track_artist} {position} {duration} {last_action} {recent_actions_block} {upcoming_block} {lyrics_block} 等变量"></textarea>
       </div>
-      <div style="display:flex;align-items:center;gap:12px;">
+      <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
         <button id="btnSave" class="btn" type="button">保存设置</button>
+        <button id="btnClearCache" class="btn secondary" type="button">立即清理音频缓存</button>
         <button id="btnFillDefaultTpl" class="btn secondary" type="button">填入默认视角模板</button>
         <span id="msg" class="status"></span>
       </div>

@@ -1,18 +1,20 @@
-"""Apple Music 异步客户端 + 本地原生 Wrapper 守护管理 + ALAC/AAC 流解密。
+"""Apple Music 异步客户端 + 本地原生 Wrapper 守护管理 + ALAC/AAC 流解密 + 纯 Python Widevine 兜底。
 
-支持两种播放模式（按登录状态自动选择）：
-1. 原生无损模式（Apple Wrapper）：
+支持两种完整播放模式（按登录状态自动选择，无需手工切换）：
+1. 原生无损模式（Apple Wrapper，可选）：
    - 在 chroot 沙箱内运行原生 arm64 wrapper（无需外置 Docker）
    - 支持网页表单输入 Apple ID + 密码与 6 位 2FA 双重验证码（仅走本地内存/文件，不回显密码）
    - 登录成功后自动保存会话并读取 STOREFRONT_ID / MUSIC_TOKEN，守护进程常驻监听本地解密端口与 m3u8 端口
    - 播放时按目标音质选择最高可用 ALAC 音轨（Hi-Res 24bit/192kHz、24bit/96kHz、16bit/48kHz、16bit/44.1kHz）或回退 AAC，流式通过本地解密端口还原为标准无加密 m4a，再用 ffmpeg 封装 faststart 或无损转封装给网页浏览器直接播放（兼容 Chrome/Safari/Firefox/Edge）
-2. 轻便网页 Token 模式（media-user-token）：
-   - 支持直接粘贴 music.apple.com 的 media-user-token（用于同步个人资料库、歌单、歌词和红心）
-   - 若未启用原生 wrapper，亦可试听 Apple Music 官方预览流或提示开启无损登录
+2. 跨平台零依赖网页 Token 模式（media-user-token + 纯 Python Widevine L3）：
+   - 适用于 x86_64 / arm64 / Windows / macOS / Docker 等任意服务器，无需 Apple Wrapper 即可开箱即用
+   - 仅需粘贴 music.apple.com 的 media-user-token，即可同步个人资料库、歌单、歌词、红心，并通过 Apple webPlayback + Widevine L3 解密完整 256kbps AAC 曲目
+   - 若两者均未登录，亦可回退试听 Apple Music 官方预览流
 """
 from __future__ import annotations
 
 import asyncio
+import base64
 import html
 import json
 import os
@@ -33,6 +35,17 @@ import aiohttp
 
 from astrbot.api import logger
 
+from .apple_widevine import (
+    APPLE_BROWSER_UA,
+    APPLE_WEB_PLAYBACK_URL,
+    APPLE_WEB_SONG_FLAVOR,
+    APPLE_WIDEVINE_KEY_SYSTEM,
+    APPLE_WIDEVINE_LICENSE_URL,
+    WidevineL3CDM,
+    build_widevine_pssh_from_key_id,
+    decrypt_cenc_fmp4,
+    parse_widevine_media_playlist,
+)
 from .netease_client import DEFAULT_UA, _mime_type_for_audio
 
 APPLE_API_HOST = "https://amp-api.music.apple.com"
@@ -188,7 +201,11 @@ def _parse_ttml_time_to_ms(raw: str) -> int:
 
 
 def parse_ttml_lyrics(ttml_xml: str) -> list[dict[str, Any]]:
-    """将 Apple Music TTML 歌词（支持逐行与逐字 span 拼接）解析为标准时间轴行列表。"""
+    """将 Apple Music TTML 歌词（支持逐行与逐字 span 拼接）解析为标准时间轴行列表。
+
+    同时保留每行的精确结束时间（end_ms / end_sec）与逐字时间片段（words），
+    让前端与桌面悬浮歌词在间奏、尾奏或长停顿处能够准确贴合实际唱词进度。
+    """
     xml_text = str(ttml_xml or "").strip()
     if not xml_text:
         return []
@@ -203,13 +220,35 @@ def parse_ttml_lyrics(ttml_xml: str) -> list[dict[str, Any]]:
         if tag != "p":
             continue
         begin = elem.attrib.get("begin") or ""
+        end_attr = elem.attrib.get("end") or ""
         t_ms = _parse_ttml_time_to_ms(begin)
+        end_ms = _parse_ttml_time_to_ms(end_attr) if end_attr else 0
 
-        # 提取主歌词与可能的嵌套翻译/背景和声
+        # 提取主歌词与可能的嵌套翻译/背景和声，并收集逐字 span 时间片
         parts: list[str] = []
         trans_parts: list[str] = []
+        word_spans: list[dict[str, Any]] = []
+
+        def _append_part(raw_piece: str, w_begin: int | None = None, w_end: int | None = None) -> None:
+            if not raw_piece:
+                return
+            parts.append(raw_piece)
+            if w_begin is not None:
+                clean_w = html.unescape(raw_piece)
+                if clean_w.strip():
+                    we = w_end if (w_end is not None and w_end > w_begin) else w_begin
+                    word_spans.append(
+                        {
+                            "start_ms": w_begin,
+                            "end_ms": we,
+                            "start_sec": round(w_begin / 1000.0, 3),
+                            "end_sec": round(we / 1000.0, 3),
+                            "text": clean_w,
+                        }
+                    )
+
         if elem.text and elem.text.strip():
-            parts.append(elem.text)
+            _append_part(elem.text)
         for child in elem:
             ctag = child.tag.split("}")[-1].lower()
             role = ""
@@ -223,25 +262,52 @@ def parse_ttml_lyrics(ttml_xml: str) -> list[dict[str, Any]]:
             elif ctag == "span" and role == "x-bg":
                 bg_txt = ctext.strip()
                 if bg_txt:
-                    parts.append(f" {bg_txt}")
+                    _append_part(f" {bg_txt}")
             else:
                 if ctext:
-                    parts.append(ctext)
+                    cb = child.attrib.get("begin") or ""
+                    ce = child.attrib.get("end") or ""
+                    if cb:
+                        wb = _parse_ttml_time_to_ms(cb)
+                        we = _parse_ttml_time_to_ms(ce) if ce else wb
+                        _append_part(ctext, wb, we)
+                    else:
+                        _append_part(ctext)
             if child.tail:
-                parts.append(child.tail)
+                _append_part(child.tail)
 
         main_text = re.sub(r"\s+", " ", "".join(parts)).strip()
         trans_text = re.sub(r"\s+", " ", " ".join(trans_parts)).strip()
         if not main_text:
             continue
-        lines.append(
-            {
-                "time_ms": t_ms,
-                "time_sec": round(t_ms / 1000.0, 3),
-                "text": html.unescape(main_text),
-                "ttext": html.unescape(trans_text),
-            }
-        )
+
+        if word_spans:
+            last_w_end = max(w["end_ms"] for w in word_spans)
+            if end_ms <= t_ms and last_w_end > t_ms:
+                end_ms = last_w_end
+
+        row: dict[str, Any] = {
+            "time_ms": t_ms,
+            "time_sec": round(t_ms / 1000.0, 3),
+            "text": html.unescape(main_text),
+            "ttext": html.unescape(trans_text),
+        }
+        if end_ms > t_ms:
+            row["end_ms"] = end_ms
+            row["end_sec"] = round(end_ms / 1000.0, 3)
+        if len(word_spans) >= 2:
+            # 清理相邻未标 end_ms 的词段
+            for idx_w, w in enumerate(word_spans):
+                if w["end_ms"] <= w["start_ms"]:
+                    if idx_w + 1 < len(word_spans) and word_spans[idx_w + 1]["start_ms"] > w["start_ms"]:
+                        w["end_ms"] = word_spans[idx_w + 1]["start_ms"]
+                    elif end_ms > w["start_ms"]:
+                        w["end_ms"] = end_ms
+                    else:
+                        w["end_ms"] = w["start_ms"] + 250
+                    w["end_sec"] = round(w["end_ms"] / 1000.0, 3)
+            row["words"] = word_spans
+        lines.append(row)
     lines.sort(key=lambda x: x["time_ms"])
     return lines
 
@@ -1187,6 +1253,10 @@ class AppleWrapperManager:
 
 # ==================== Apple Music 统一客户端（与 NeteaseClient / QQMusicClient 同协议） ====================
 
+class _NoHlsLegacyAudioError(RuntimeError):
+    """原生 Wrapper 仅返回老版非 HLS 有损音频（如 .m4p），应直接交由 Widevine AAC 通道处理。"""
+
+
 class AppleMusicClient:
     """Apple Music 异步客户端，兼容 MusicRoomService 的多平台统一协议。"""
 
@@ -1199,6 +1269,8 @@ class AppleMusicClient:
         wrapper_dir: Path | None = None,
         cache_dir: Path | None = None,
         storefront: str = "cn",
+        audio_cache_ttl_hours: int = 24,
+        audio_cache_max_files: int = 24,
     ) -> None:
         self._media_user_token: str = ""
         self._storefront: str = str(storefront or "cn").strip().lower() or "cn"
@@ -1206,6 +1278,7 @@ class AppleMusicClient:
         self._dev_token_at: float = 0.0
         self._session: aiohttp.ClientSession | None = None
         self._track_detail_cache: dict[str, dict[str, Any]] = {}
+        self._lyric_cache: dict[str, dict[str, Any]] = {}
         self._url_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
         self._decrypt_locks: dict[str, asyncio.Lock] = {}
         self._personal_station_ids: list[str] = []
@@ -1219,8 +1292,11 @@ class AppleMusicClient:
 
         default_wrapper_dir = Path(__file__).resolve().parent / "data" / "apple_wrapper"
         self.wrapper = AppleWrapperManager(wrapper_dir=wrapper_dir or default_wrapper_dir)
+        self._widevine_cdm = WidevineL3CDM()
         self.cache_dir = Path(cache_dir or (Path(__file__).resolve().parent / "data" / "temp" / "apple_audio_cache"))
         self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.audio_cache_ttl_hours: int = max(0, min(8760, int(audio_cache_ttl_hours or 0)))
+        self.audio_cache_max_files: int = max(0, min(500, int(audio_cache_max_files or 0)))
 
         if cookie:
             self.set_cookie(cookie)
@@ -1416,8 +1492,8 @@ class AppleMusicClient:
         if not logged_in:
             return {"logged_in": False, "profile": None, "wrapper": w_status}
 
-        w_status = {**w_status, "storefront": sf}
-        mode_desc = "原生无损引擎" if w_status.get("daemon_ready") else "网页 Token"
+        w_status = {**w_status, "storefront": sf, "widevine_ready": bool(mut_valid)}
+        mode_desc = "原生无损引擎" if w_status.get("daemon_ready") else "网页 Token (AAC 256kbps)"
         email_part = f" · {w_status['login_email_hint']}" if w_status.get("login_email_hint") else ""
         return {
             "logged_in": True,
@@ -1491,6 +1567,9 @@ class AppleMusicClient:
         sid = str(song_id or "").strip()
         if not sid or not self._media_user_token:
             return {"song_id": sid, "lines": [], "instrumental": False}
+        cached = self._lyric_cache.get(sid)
+        if cached is not None:
+            return cached
         sf = self.storefront
         for kind in ("syllable-lyrics", "lyrics"):
             data = await self._api_get(
@@ -1503,7 +1582,11 @@ class AppleMusicClient:
                 ttml = str(((rows[0].get("attributes") or {}).get("ttml")) or "")
                 lines = parse_ttml_lyrics(ttml)
                 if lines:
-                    return {"song_id": sid, "lines": lines, "instrumental": False}
+                    payload = {"song_id": sid, "lines": lines, "instrumental": False}
+                    if len(self._lyric_cache) > 120:
+                        self._lyric_cache.clear()
+                    self._lyric_cache[sid] = payload
+                    return payload
         return {"song_id": sid, "lines": [], "instrumental": False}
 
     # ---------- 推荐 / 排行榜 / 个人资料库歌单 ----------
@@ -2035,18 +2118,178 @@ class AppleMusicClient:
 
     # ---------- 音频解密与本地播放文件生成 ----------
 
-    def _prune_audio_cache(self, max_files: int = 24) -> None:
+    def configure_audio_cache(
+        self,
+        *,
+        ttl_hours: int | None = None,
+        max_files: int | None = None,
+    ) -> None:
+        if ttl_hours is not None:
+            self.audio_cache_ttl_hours = max(0, min(8760, int(ttl_hours)))
+        if max_files is not None:
+            self.audio_cache_max_files = max(0, min(500, int(max_files)))
+
+    def get_audio_cache_stats(self) -> dict[str, Any]:
+        audio_files: list[Path] = []
+        total_bytes = 0
+        meta_files = 0
         try:
-            files = sorted(self.cache_dir.glob("*.flac"), key=lambda p: p.stat().st_mtime, reverse=True)
-            files += sorted(self.cache_dir.glob("*.m4a"), key=lambda p: p.stat().st_mtime, reverse=True)
-            files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-            for old in files[max_files:]:
-                try:
-                    old.unlink()
-                except Exception:
-                    pass
+            if self.cache_dir.exists():
+                for p in self.cache_dir.iterdir():
+                    if not p.is_file():
+                        continue
+                    try:
+                        sz = p.stat().st_size
+                    except Exception:
+                        sz = 0
+                    total_bytes += sz
+                    suf = p.suffix.lower()
+                    if suf in (".flac", ".m4a") and not p.name.startswith(".tmp_"):
+                        audio_files.append(p)
+                    elif suf == ".json":
+                        meta_files += 1
         except Exception:
             pass
+        return {
+            "audio_files": len(audio_files),
+            "meta_files": meta_files,
+            "total_bytes": total_bytes,
+            "ttl_hours": self.audio_cache_ttl_hours,
+            "max_files": self.audio_cache_max_files,
+        }
+
+    def _remove_cached_audio_pair(self, audio_path: Path) -> int:
+        freed = 0
+        for target in (audio_path, audio_path.with_suffix(".json")):
+            if not target.exists():
+                continue
+            try:
+                sz = target.stat().st_size
+            except Exception:
+                sz = 0
+            try:
+                target.unlink()
+                freed += sz
+            except Exception:
+                pass
+        return freed
+
+    def _prune_audio_cache(
+        self,
+        max_files: int | None = None,
+        ttl_hours: int | None = None,
+        *,
+        clear_all: bool = False,
+        protect_song_ids: set[str] | None = None,
+        now: float | None = None,
+    ) -> dict[str, int]:
+        removed_audio = 0
+        removed_meta = 0
+        freed_bytes = 0
+        try:
+            if not self.cache_dir.exists():
+                return {"removed_audio": 0, "removed_meta": 0, "freed_bytes": 0}
+            now_ts = float(now if now is not None else time.time())
+            eff_max = self.audio_cache_max_files if max_files is None else max(0, int(max_files))
+            eff_ttl_hours = self.audio_cache_ttl_hours if ttl_hours is None else max(0, int(ttl_hours))
+            protected = {str(s).strip() for s in (protect_song_ids or set()) if str(s).strip()}
+
+            def _is_protected(p: Path) -> bool:
+                if not protected:
+                    return False
+                stem = p.stem
+                sid = stem.split("_", 1)[0]
+                return sid in protected
+
+            audio_files: list[Path] = []
+            for pat in ("*.flac", "*.m4a"):
+                for p in self.cache_dir.glob(pat):
+                    if p.is_file() and not p.name.startswith(".tmp_"):
+                        audio_files.append(p)
+            audio_files.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0.0, reverse=True)
+
+            kept_audio: list[Path] = []
+            cutoff = now_ts - eff_ttl_hours * 3600.0 if eff_ttl_hours > 0 else 0.0
+
+            for idx, p in enumerate(audio_files):
+                try:
+                    mtime = p.stat().st_mtime
+                except Exception:
+                    continue
+                if _is_protected(p):
+                    kept_audio.append(p)
+                    continue
+                expired = bool(clear_all or (cutoff > 0 and mtime < cutoff))
+                if expired:
+                    freed_bytes += self._remove_cached_audio_pair(p)
+                    removed_audio += 1
+                    continue
+                kept_audio.append(p)
+
+            if not clear_all and eff_max > 0 and len(kept_audio) > eff_max:
+                for old in kept_audio[eff_max:]:
+                    if _is_protected(old):
+                        continue
+                    freed_bytes += self._remove_cached_audio_pair(old)
+                    removed_audio += 1
+
+            # 顺带清理没有对应音频文件的孤儿 .json 与超过 1 小时的残留 .tmp_*
+            remaining_stems: set[str] = set()
+            for pat in ("*.flac", "*.m4a"):
+                for p in self.cache_dir.glob(pat):
+                    if p.is_file() and not p.name.startswith(".tmp_"):
+                        remaining_stems.add(p.stem)
+            for mp in self.cache_dir.glob("*.json"):
+                if not mp.is_file():
+                    continue
+                if mp.stem not in remaining_stems:
+                    try:
+                        sz = mp.stat().st_size
+                    except Exception:
+                        sz = 0
+                    try:
+                        mp.unlink()
+                        removed_meta += 1
+                        freed_bytes += sz
+                    except Exception:
+                        pass
+            for tp in self.cache_dir.glob(".tmp_*"):
+                if not tp.is_file():
+                    continue
+                try:
+                    st = tp.stat()
+                    if clear_all or (now_ts - st.st_mtime) > 3600.0:
+                        tp.unlink()
+                        freed_bytes += st.st_size
+                except Exception:
+                    pass
+
+            if removed_audio > 0:
+                self._url_cache = {
+                    k: v
+                    for k, v in self._url_cache.items()
+                    if not (v[1].get("local_path") and not Path(str(v[1]["local_path"])).exists())
+                }
+        except Exception:
+            pass
+        return {
+            "removed_audio": removed_audio,
+            "removed_meta": removed_meta,
+            "freed_bytes": freed_bytes,
+        }
+
+    def prune_audio_cache(
+        self,
+        *,
+        clear_all: bool = False,
+        protect_song_ids: set[str] | None = None,
+        now: float | None = None,
+    ) -> dict[str, int]:
+        return self._prune_audio_cache(
+            clear_all=clear_all,
+            protect_song_ids=protect_song_ids,
+            now=now,
+        )
 
     async def _decrypt_to_local_file(self, song_id: str, level: str) -> dict[str, Any]:
         """调用本地原生 Wrapper 拉取加密流并解密，输出浏览器全兼容的无损 FLAC 或 M4A 文件。"""
@@ -2056,6 +2299,10 @@ class AppleMusicClient:
             for ext, mime in (("flac", "audio/flac"), ("m4a", "audio/mp4")):
                 cached = self.cache_dir / f"{song_id}_{level}.{ext}"
                 if cached.exists() and cached.stat().st_size > 16384:
+                    try:
+                        os.utime(cached, None)
+                    except Exception:
+                        pass
                     meta_p = self.cache_dir / f"{song_id}_{level}.json"
                     meta = {}
                     if meta_p.exists():
@@ -2079,10 +2326,24 @@ class AppleMusicClient:
                     }
 
             master_url = await self.wrapper.fetch_master_playlist_url(song_id)
+            if ".m4p" in master_url.lower():
+                raise _NoHlsLegacyAudioError(
+                    "该曲目仅提供老版非 HLS 音频（m4p），自动切至 Widevine 完整 AAC 通道"
+                )
             sess = await self._ensure_session()
             async with sess.get(master_url) as r:
                 r.raise_for_status()
-                master_text = await r.text()
+                ct = str(r.headers.get("Content-Type") or "").lower()
+                if "audio/" in ct or "octet-stream" in ct:
+                    raise _NoHlsLegacyAudioError(
+                        f"该曲目无 HLS 播放列表（返回二进制音频流 {ct}），自动切至 Widevine 完整 AAC 通道"
+                    )
+                raw_master = await r.read()
+                if not raw_master.lstrip().startswith(b"#EXTM3U"):
+                    raise _NoHlsLegacyAudioError(
+                        "该曲目返回非 M3U8 文本流（可能为老版有损音源），自动切至 Widevine 完整 AAC 通道"
+                    )
+                master_text = raw_master.decode("utf-8", errors="strict")
 
             variant = _pick_hls_variant(master_text, master_url, requested_level=level)
             async with sess.get(variant["stream_url"], timeout=aiohttp.ClientTimeout(total=120)) as r2:
@@ -2162,6 +2423,172 @@ class AppleMusicClient:
                 "mime_type": out_mime,
             }
 
+    async def _decrypt_widevine_aac_to_local_file(self, song_id: str, requested_level: str) -> dict[str, Any]:
+        """纯 Python Widevine L3 解密通道：仅凭 media-user-token 获取完整 256kbps AAC（跨平台免 Wrapper）。"""
+        self._sync_from_wrapper_files()
+        if not self._media_user_token:
+            raise RuntimeError("尚未提供 Apple Music media-user-token")
+
+        cache_tag = f"{song_id}_wv_aac"
+        lock = self._decrypt_locks.setdefault(f"{song_id}:wv_aac", asyncio.Lock())
+        async with lock:
+            cached = self.cache_dir / f"{cache_tag}.m4a"
+            if cached.exists() and cached.stat().st_size > 16384:
+                try:
+                    os.utime(cached, None)
+                except Exception:
+                    pass
+                return {
+                    "ok": True,
+                    "song_id": song_id,
+                    "local_path": str(cached),
+                    "url": f"file://{cached}",
+                    "requested_level": requested_level,
+                    "level": "exhigh",
+                    "level_label": "高质量 AAC 256kbps",
+                    "downgraded": requested_level != "exhigh",
+                    "br": 256000,
+                    "is_trial": False,
+                    "type": "m4a",
+                    "mime_type": "audio/mp4",
+                    "engine": "widevine",
+                }
+
+            dev_token = await self.get_dev_token()
+            api_headers = {
+                "Content-Type": "application/json",
+                "Origin": APPLE_WEB_ORIGIN,
+                "Referer": self.STREAM_REFERER,
+                "User-Agent": APPLE_BROWSER_UA,
+                "Authorization": f"Bearer {dev_token}",
+                "x-apple-music-user-token": self._media_user_token,
+                "Media-User-Token": self._media_user_token,
+            }
+            sess = await self._ensure_session()
+
+            # 1) 调用 webPlayback 获取 28:ctrp256 AAC HLS 播放列表地址
+            async with sess.post(
+                APPLE_WEB_PLAYBACK_URL,
+                headers=api_headers,
+                json={"salableAdamId": str(song_id)},
+                timeout=aiohttp.ClientTimeout(total=30),
+            ) as resp:
+                pb_data = await resp.json(content_type=None)
+            song_list = pb_data.get("songList") if isinstance(pb_data, dict) else None
+            if not isinstance(song_list, list) or not song_list:
+                raise RuntimeError(f"Apple webPlayback 未返回曲目资产 (status={pb_data.get('status') if isinstance(pb_data, dict) else 'unknown'})")
+
+            playlist_url = ""
+            assets = song_list[0].get("assets") or []
+            for asset in assets:
+                if isinstance(asset, dict) and asset.get("flavor") == APPLE_WEB_SONG_FLAVOR and asset.get("URL"):
+                    playlist_url = str(asset["URL"])
+                    break
+            if not playlist_url:
+                raise RuntimeError("该曲目在 Apple 网页端未提供 28:ctrp256 Widevine 流")
+
+            # 2) 拉取媒体播放列表并解析 Key URI 与分片 URL
+            async with sess.get(playlist_url, timeout=aiohttp.ClientTimeout(total=30)) as r_pl:
+                r_pl.raise_for_status()
+                pl_text = await r_pl.text()
+            pl = parse_widevine_media_playlist(playlist_url, pl_text)
+
+            # 3) 若流加密，用纯 Python Widevine L3 CDM 向苹果许可服务器换取 AES-128 内容密钥
+            content_key = b""
+            if pl["encrypted"]:
+                pssh_bytes = build_widevine_pssh_from_key_id(pl["key_payload_b64"])
+                challenge, request_msg = self._widevine_cdm.build_license_request(pssh_bytes)
+                lic_payload = {
+                    "challenge": base64.b64encode(challenge).decode("ascii"),
+                    "key-system": APPLE_WIDEVINE_KEY_SYSTEM,
+                    "uri": pl["key_uri"],
+                    "adamId": str(song_id),
+                    "isLibrary": False,
+                    "user-initiated": True,
+                }
+                async with sess.post(
+                    APPLE_WIDEVINE_LICENSE_URL,
+                    headers=api_headers,
+                    json=lic_payload,
+                    timeout=aiohttp.ClientTimeout(total=30),
+                ) as r_lic:
+                    lic_data = await r_lic.json(content_type=None)
+                if not isinstance(lic_data, dict) or lic_data.get("errorCode", 0) != 0 or lic_data.get("status", 0) != 0:
+                    raise RuntimeError(
+                        f"Apple Widevine 许可签发被拒绝 (errorCode={lic_data.get('errorCode') if isinstance(lic_data, dict) else 'unknown'}, "
+                        f"status={lic_data.get('status') if isinstance(lic_data, dict) else 'unknown'})"
+                    )
+                lic_b64 = str(lic_data.get("license") or "")
+                if not lic_b64:
+                    raise RuntimeError("Apple Widevine 许可响应缺少 license 字段")
+                content_key = self._widevine_cdm.extract_content_key(request_msg, base64.b64decode(lic_b64))
+
+            # 4) 下载音频流（单曲播放列表里 EXT-X-MAP 本身即为整首 byte-range MP4；若存在独立分片再拼接）
+            init_url = str(pl.get("init_url") or "")
+            seg_urls = [u for u in (pl.get("segment_urls") or []) if u != init_url]
+            if not seg_urls:
+                async with sess.get(init_url, timeout=aiohttp.ClientTimeout(total=120)) as r_full:
+                    r_full.raise_for_status()
+                    raw_mp4 = await r_full.read()
+            else:
+                sem = asyncio.Semaphore(8)
+
+                async def _dl_seg(u: str) -> bytes:
+                    async with sem:
+                        async with sess.get(u, timeout=aiohttp.ClientTimeout(total=90)) as r_seg:
+                            r_seg.raise_for_status()
+                            return await r_seg.read()
+
+                chunks = await asyncio.gather(*(_dl_seg(u) for u in ([init_url] + seg_urls)))
+                raw_mp4 = b"".join(chunks)
+
+            # 5) CENC/CBCS 解密 + ffmpeg +faststart 重封装（若有 ffmpeg）
+            clear_mp4 = (
+                await asyncio.to_thread(decrypt_cenc_fmp4, raw_mp4, content_key)
+                if content_key
+                else raw_mp4
+            )
+
+            ffmpeg_bin = shutil.which("ffmpeg")
+            out_path = self.cache_dir / f"{cache_tag}.m4a"
+            tmp_in = self.cache_dir / f".tmp_{cache_tag}_{int(time.time() * 1000)}.in.m4a"
+            tmp_out = self.cache_dir / f".tmp_{cache_tag}_{int(time.time() * 1000)}.out.m4a"
+            try:
+                tmp_in.write_bytes(clear_mp4)
+                if ffmpeg_bin:
+                    cmd = [ffmpeg_bin, "-y", "-loglevel", "error", "-i", str(tmp_in), "-c", "copy", "-movflags", "+faststart", str(tmp_out)]
+                    proc = await asyncio.to_thread(subprocess.run, cmd, capture_output=True, timeout=90)
+                    if proc.returncode == 0 and tmp_out.exists() and tmp_out.stat().st_size > 1024:
+                        tmp_out.replace(out_path)
+                    else:
+                        tmp_in.replace(out_path)
+                else:
+                    tmp_in.replace(out_path)
+            finally:
+                for p in (tmp_in, tmp_out):
+                    if p.exists():
+                        try:
+                            p.unlink()
+                        except Exception:
+                            pass
+
+            self._prune_audio_cache()
+            return {
+                "ok": True,
+                "song_id": song_id,
+                "local_path": str(out_path),
+                "url": f"file://{out_path}",
+                "requested_level": requested_level,
+                "level": "exhigh",
+                "level_label": "高质量 AAC 256kbps",
+                "downgraded": requested_level != "exhigh",
+                "br": 256000,
+                "is_trial": False,
+                "type": "m4a",
+                "mime_type": "audio/mp4",
+                "engine": "widevine",
+            }
+
     async def get_song_url(
         self,
         song_id: str,
@@ -2179,7 +2606,7 @@ class AppleMusicClient:
             if not lp or Path(lp).exists():
                 return dict(info)
 
-        # 1. 优先走本地原生 Wrapper 无损解密通道
+        # 1. 优先走本地原生 Wrapper 无损解密通道（支持 Hi-Res / 无损 ALAC）
         if self.wrapper.is_daemon_ready() or self.wrapper.has_saved_session():
             try:
                 if not self.wrapper.is_daemon_ready():
@@ -2188,12 +2615,28 @@ class AppleMusicClient:
                     res = await self._decrypt_to_local_file(sid, req)
                     self._url_cache[cache_key] = (time.time(), res)
                     return dict(res)
+            except _NoHlsLegacyAudioError as exc:
+                logger.info(f"[AppleMusic] 曲目({sid})仅提供老版有损音源，跳过 HLS 并切换至 Widevine AAC 通道: {exc}")
+                if not auto_downgrade:
+                    return {"ok": False, "song_id": sid, "url": "", "error": str(exc)}
             except Exception as exc:
                 logger.warning(f"[AppleMusic] 原生无损解密失败({sid}): {exc}")
                 if not auto_downgrade:
                     return {"ok": False, "song_id": sid, "url": "", "error": str(exc)}
 
-        # 2. 未登录或降级兜底：返回 Apple Music 官方预览试听直链
+        # 2. 跨平台兜底通道：有 media-user-token 时，走纯 Python Widevine L3 解密完整 256kbps AAC（不依赖 arm64 wrapper）
+        self._sync_from_wrapper_files()
+        if self._media_user_token and sid.isdigit():
+            try:
+                res = await self._decrypt_widevine_aac_to_local_file(sid, req)
+                self._url_cache[cache_key] = (time.time(), res)
+                return dict(res)
+            except Exception as exc:
+                logger.warning(f"[AppleMusic] Widevine AAC 解密失败({sid}): {exc}")
+                if not auto_downgrade:
+                    return {"ok": False, "song_id": sid, "url": "", "error": str(exc)}
+
+        # 3. 未登录或全部降级兜底：返回 Apple Music 官方预览试听直链
         details = await self.get_song_detail([sid])
         track = details[0] if details else {}
         preview_url = str(track.get("preview_url") or "").strip()
@@ -2218,5 +2661,5 @@ class AppleMusicClient:
             "ok": False,
             "song_id": sid,
             "url": "",
-            "error": "请先在右上角完成 Apple Music 原生登录以播放完整无损曲目",
+            "error": "请先在右上角粘贴 Apple Music media-user-token 或完成原生登录以播放完整曲目",
         }

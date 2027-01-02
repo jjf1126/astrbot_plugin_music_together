@@ -21,10 +21,12 @@ import asyncio
 import base64
 import copy
 import hmac
+import json
 import socket
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import aiohttp
 
@@ -42,11 +44,17 @@ try:
         FileResponse,
         HTMLResponse,
         JSONResponse,
+        Response,
         StreamingResponse,
     )
 except ImportError as exc:
     raise ImportError("请确认已安装依赖: pip install fastapi uvicorn aiohttp pycryptodome qrcode pillow") from exc
 
+from .download_manager import (
+    build_content_disposition,
+    guess_audio_ext,
+    sanitize_filename,
+)
 from .music_service import (
     DEFAULT_CONTEXT_PROMPT_TEMPLATE,
     PLATFORM_LABELS,
@@ -83,7 +91,7 @@ def _const_eq(a: str, b: str) -> bool:
     PLUGIN_NAME,
     "Alkaid",
     "网易云 / QQ音乐 / Apple Music 三平台一起听歌独立网页与同步工具：自由切换并记住上次平台、实时歌词滚动、搜歌选歌、每日推荐/私人漫游自动续播与 AI 实时感知切歌",
-    "1.3.0",
+    "1.4.0",
     "https://github.com/jjf1126/astrbot_plugin_music_together",
 )
 class MusicTogetherPlugin(Star):
@@ -127,9 +135,16 @@ class MusicTogetherPlugin(Star):
                 self.config.get("lyric_context_after", 2), 2, 0, 30
             ),
             custom_context_prompt=str(self.config.get("custom_context_prompt", "") or ""),
+            audio_cache_ttl_hours=self._parse_int_range(
+                self.config.get("audio_cache_ttl_hours", 24), 24, 0, 8760
+            ),
+            audio_cache_max_files=self._parse_int_range(
+                self.config.get("audio_cache_max_files", 24), 24, 0, 500
+            ),
         )
 
         self.app = self._create_fastapi_app()
+        self._stream_session: aiohttp.ClientSession | None = None
         self.server: uvicorn.Server | None = None
         self._server_task: asyncio.Task | None = None
         self._init_task: asyncio.Task | None = None
@@ -179,6 +194,8 @@ class MusicTogetherPlugin(Star):
             "auto_recommend_enabled": True,
             "import_cookie_from_link_parser": True,
             "use_plugin_data_dir": True,
+            "audio_cache_ttl_hours": 24,
+            "audio_cache_max_files": 24,
         }
         updates = {k: v for k, v in defaults.items() if k not in self.config}
         if updates:
@@ -508,6 +525,24 @@ class MusicTogetherPlugin(Star):
             tpl = str(payload.get("custom_context_prompt") or "")
             updates["custom_context_prompt"] = tpl
             pref_kwargs["custom_context_prompt"] = tpl
+        if "audio_cache_ttl_hours" in payload:
+            val = self._parse_int_range(
+                payload.get("audio_cache_ttl_hours"),
+                self.room.audio_cache_ttl_hours,
+                0,
+                8760,
+            )
+            updates["audio_cache_ttl_hours"] = val
+            pref_kwargs["audio_cache_ttl_hours"] = val
+        if "audio_cache_max_files" in payload:
+            val = self._parse_int_range(
+                payload.get("audio_cache_max_files"),
+                self.room.audio_cache_max_files,
+                0,
+                500,
+            )
+            updates["audio_cache_max_files"] = val
+            pref_kwargs["audio_cache_max_files"] = val
         if "web_actor_qq" in payload:
             updates["web_actor_qq"] = str(payload.get("web_actor_qq") or "").strip()
         if "web_actor_name_override" in payload:
@@ -550,6 +585,9 @@ class MusicTogetherPlugin(Star):
             "lyric_context_after": self.room.lyric_context_after,
             "custom_context_prompt": self.room.custom_context_prompt,
             "default_context_prompt": DEFAULT_CONTEXT_PROMPT_TEMPLATE,
+            "audio_cache_ttl_hours": self.room.audio_cache_ttl_hours,
+            "audio_cache_max_files": self.room.audio_cache_max_files,
+            "audio_cache_stats": self.room.get_audio_cache_stats(),
             "default_platform": self.room.platform,
             "default_quality": normalize_platform_quality(
                 self.room.platform, self.room.default_quality, default="lossless"
@@ -592,9 +630,49 @@ class MusicTogetherPlugin(Star):
                 str(self.config.get("auth_username", "") or ""),
                 str(self.config.get("auth_password", "") or ""),
             ),
-            exempt_paths=("/health",),
+            exempt_paths=("/health", "/sw.js"),
         )
         self.auth_guard.attach(app)
+
+        @app.get("/sw.js")
+        async def service_worker_js():
+            sw_code = (
+                "const CACHE_NAME = 'mt-offline-shell-v12';\n"
+                "self.addEventListener('install', (e) => { self.skipWaiting(); });\n"
+                "self.addEventListener('activate', (e) => {\n"
+                "  e.waitUntil(\n"
+                "    caches.keys().then((keys) => Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))))\n"
+                "      .then(() => self.clients.claim())\n"
+                "  );\n"
+                "});\n"
+                "self.addEventListener('fetch', (e) => {\n"
+                "  const req = e.request;\n"
+                "  if (req.method !== 'GET') return;\n"
+                "  const url = new URL(req.url);\n"
+                "  if (url.origin !== self.location.origin) return;\n"
+                "  if (url.pathname === '/__native_local_audio__' || url.pathname === '/__native_custom_bg__') return;\n"
+                "  if (req.mode === 'navigate' || url.pathname === '/' || url.pathname === '/index.html') {\n"
+                "    e.respondWith(\n"
+                "      fetch(req).then((resp) => {\n"
+                "        if (resp && resp.ok && resp.type === 'basic') {\n"
+                "          const ct = (resp.headers.get('content-type') || '').toLowerCase();\n"
+                "          const finalPath = resp.url ? new URL(resp.url).pathname : url.pathname;\n"
+                "          if (ct.includes('text/html') && !finalPath.startsWith('/_auth/')) {\n"
+                "            const copy = resp.clone();\n"
+                "            caches.open(CACHE_NAME).then((c) => c.put('/', copy)).catch(() => {});\n"
+                "          }\n"
+                "        }\n"
+                "        return resp;\n"
+                "      }).catch(() => caches.match('/'))\n"
+                "    );\n"
+                "  }\n"
+                "});\n"
+            )
+            return Response(
+                content=sw_code,
+                media_type="application/javascript; charset=utf-8",
+                headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"},
+            )
 
         @app.get("/health")
         async def health():
@@ -610,7 +688,23 @@ class MusicTogetherPlugin(Star):
         async def index():
             if not self.player_html_path.exists():
                 return HTMLResponse("<h1>Player template missing</h1>", status_code=500)
-            return HTMLResponse(self.player_html_path.read_text(encoding="utf-8"))
+            html_text = self.player_html_path.read_text(encoding="utf-8")
+            stream_token = self.auth_guard.issue_session_token(ttl_seconds=30 * 86400)
+            if stream_token:
+                inject_tag = f"<script>window.__MT_STREAM_TOKEN__={json.dumps(stream_token)};</script>"
+                if "</head>" in html_text:
+                    html_text = html_text.replace("</head>", inject_tag + "\n</head>", 1)
+                else:
+                    html_text = inject_tag + html_text
+            return HTMLResponse(
+                html_text,
+                headers={"Cache-Control": "no-cache, must-revalidate"},
+            )
+
+        @app.get("/api/stream-token")
+        async def api_stream_token():
+            token = self.auth_guard.issue_session_token(ttl_seconds=30 * 86400)
+            return JSONResponse({"ok": True, "token": token})
 
         @app.get("/api/state")
         async def api_state():
@@ -668,6 +762,16 @@ class MusicTogetherPlugin(Star):
             cleared = self.room.clear_action_logs()
             await self.room.broadcast_state(event_type="state")
             return JSONResponse({"ok": True, "cleared": cleared})
+
+        @app.post("/api/cache/clear")
+        async def api_cache_clear(request: Request):
+            try:
+                body = await request.json()
+            except Exception:
+                body = {}
+            clear_all = bool(body.get("clear_all", True)) if isinstance(body, dict) else True
+            res = self.room.cleanup_audio_cache(clear_all=clear_all)
+            return JSONResponse({"ok": True, **res})
 
         @app.get("/api/preferences")
         async def api_get_preferences():
@@ -786,6 +890,7 @@ class MusicTogetherPlugin(Star):
                 actor=actor,
                 replace_queue=bool(body.get("replace_queue", False)),
                 extra_tracks=extra_tracks,
+                preserve_platform=bool(body.get("preserve_platform", False)),
             )
 
         @app.post("/api/queue/add")
@@ -799,6 +904,7 @@ class MusicTogetherPlugin(Star):
                 tracks,
                 play_next=bool(body.get("play_next", False)),
                 actor=actor,
+                preserve_platform=bool(body.get("preserve_platform", False)),
             )
 
         @app.post("/api/queue/remove")
@@ -1002,10 +1108,39 @@ class MusicTogetherPlugin(Star):
                 res["profile"] = acc.get("profile")
             return res
 
-        # ---- 音频流代理（支持本地无损解密文件直出与上游 Range 拖动进度条） ----
+        # ---- 歌词与曲目详情查询（供设备本地缓存下载时随音频一并拉取，不占服务器磁盘） ----
+
+        @app.get("/api/lyrics/{song_id}")
+        async def api_track_lyrics(song_id: str, platform: str = ""):
+            plat = normalize_platform(platform, default=self.room.platform) if platform else self.room.platform
+            self.room.sync_cookies_from_link_parser(platform=plat)
+            lyrics = await self.room.get_enhanced_lyrics(plat, song_id)
+            return JSONResponse({"ok": True, "platform": plat, "song_id": song_id, "lyrics": lyrics})
+
+        # ---- 音频流代理（纯转发流媒体与无损解密直出，不向服务器持久化下载文件；支持 download=true 直存设备） ----
+
+        def _get_stream_session() -> aiohttp.ClientSession:
+            if self._stream_session is None or self._stream_session.closed:
+                connector = aiohttp.TCPConnector(
+                    limit=32,
+                    limit_per_host=12,
+                    ttl_dns_cache=300,
+                    keepalive_timeout=60,
+                    enable_cleanup_closed=True,
+                )
+                timeout = aiohttp.ClientTimeout(total=None, sock_connect=12, sock_read=30)
+                self._stream_session = aiohttp.ClientSession(connector=connector, timeout=timeout)
+            return self._stream_session
 
         @app.get("/api/stream/{song_id}")
-        async def api_stream(song_id: str, request: Request, quality: str = "", platform: str = ""):
+        async def api_stream(
+            song_id: str,
+            request: Request,
+            quality: str = "",
+            platform: str = "",
+            download: bool = False,
+            filename: str = "",
+        ):
             plat = normalize_platform(platform, default=self.room.platform) if platform else self.room.platform
             self.room.sync_cookies_from_link_parser(platform=plat)
             client = self.room.get_client(plat)
@@ -1014,12 +1149,35 @@ class MusicTogetherPlugin(Star):
             info = await client.get_song_url(song_id, level=req_level, auto_downgrade=True)
             if info.get("cookie_refreshed"):
                 self.room.persist_refreshed_platform_cookie(plat)
+            level_label = str(info.get("level_label") or get_quality_label(plat, info.get("level")) or "")
+            audio_type = str(info.get("type") or "").strip().lower()
+
+            def _make_extra_headers(mime_str: str, fallback_url: str = "") -> dict[str, str]:
+                hdrs: dict[str, str] = {
+                    "Accept-Ranges": "bytes",
+                    "X-Audio-Level": str(info.get("level") or ""),
+                    "X-Audio-Type": audio_type or guess_audio_ext(mime_type=mime_str, url=fallback_url).lstrip("."),
+                    "X-Audio-Bitrate": str(int(info.get("br") or 0)),
+                    "X-Accel-Buffering": "no",
+                }
+                if level_label:
+                    hdrs["X-Audio-Level-Label"] = quote(level_label, safe="")
+                if download:
+                    ext = guess_audio_ext(audio_type=audio_type, mime_type=mime_str, url=fallback_url)
+                    base_name = sanitize_filename(filename or song_id, fallback=song_id or "song")
+                    if not base_name.lower().endswith(ext):
+                        base_name = f"{base_name}{ext}"
+                    hdrs["Content-Disposition"] = build_content_disposition(base_name)
+                else:
+                    hdrs["Cache-Control"] = "private, max-age=300"
+                return hdrs
+
             local_path = str(info.get("local_path") or "").strip()
             if local_path:
                 lp = Path(local_path)
                 if lp.exists() and lp.is_file():
                     mime = str(info.get("mime_type") or "audio/flac")
-                    return FileResponse(str(lp), media_type=mime, headers={"Accept-Ranges": "bytes"})
+                    return FileResponse(str(lp), media_type=mime, headers=_make_extra_headers(mime, str(lp)))
             audio_url = str(info.get("url") or "")
             if not audio_url or audio_url.startswith("file://"):
                 raise HTTPException(
@@ -1031,29 +1189,26 @@ class MusicTogetherPlugin(Star):
             upstream_headers = {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/128.0.0.0 Safari/537.36",
                 "Referer": referer,
+                "Connection": "keep-alive",
             }
             range_hdr = request.headers.get("range")
-            if range_hdr:
+            if range_hdr and not download:
                 upstream_headers["Range"] = range_hdr
 
-            timeout = aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=30)
-            session = aiohttp.ClientSession(timeout=timeout)
+            session = _get_stream_session()
             try:
                 resp = await session.get(audio_url, headers=upstream_headers, allow_redirects=True)
             except Exception as exc:
-                await session.close()
                 raise HTTPException(status_code=502, detail=f"上游音频连接失败: {exc}")
 
             if resp.status >= 400:
                 status_code = resp.status
                 resp.release()
-                await session.close()
                 raise HTTPException(status_code=status_code, detail="音频资源不可用或版权受限")
 
             raw_ctype = (resp.headers.get("Content-Type") or "").strip()
             if "text/html" in raw_ctype.lower():
                 resp.release()
-                await session.close()
                 raise HTTPException(status_code=403, detail="该歌曲需要 VIP 权限或暂无音源")
 
             fallback_mime = str(info.get("mime_type") or "audio/mpeg")
@@ -1062,20 +1217,27 @@ class MusicTogetherPlugin(Star):
             else:
                 ctype = raw_ctype
 
-            out_headers: dict[str, str] = {"Accept-Ranges": "bytes"}
+            out_headers: dict[str, str] = _make_extra_headers(ctype, str(resp.url))
             for h in ("Content-Length", "Content-Range"):
                 if resp.headers.get(h):
                     out_headers[h] = resp.headers[h]
 
             async def _gen():
                 try:
-                    async for chunk in resp.content.iter_chunked(65536):
+                    async for chunk in resp.content.iter_chunked(262144):
                         yield chunk
+                except (asyncio.CancelledError, GeneratorExit):
+                    raise
+                except Exception as exc:
+                    logger.debug(f"[MusicTogether] 音频流传输中断: {exc}")
                 finally:
                     resp.release()
-                    await session.close()
 
             return StreamingResponse(_gen(), status_code=resp.status, media_type=ctype, headers=out_headers)
+
+        @app.post("/api/preload/next")
+        async def api_preload_next():
+            return await self.room.preload_upcoming_track()
 
         # ---- WebSocket 双向实时同步 ----
 
@@ -1086,6 +1248,16 @@ class MusicTogetherPlugin(Star):
                 return
             await ws.accept()
             self.room.register_ws(ws)
+
+            async def _server_keepalive():
+                try:
+                    while True:
+                        await asyncio.sleep(20.0)
+                        await ws.send_json({"type": "pong", "ts": time.time()})
+                except Exception:
+                    return
+
+            keepalive_task = asyncio.create_task(_server_keepalive())
             try:
                 await ws.send_json({"type": "init", "state": self.room.build_snapshot(include_lyrics=True)})
                 while True:
@@ -1100,14 +1272,18 @@ class MusicTogetherPlugin(Star):
                             is_playing=msg.get("is_playing"),
                             song_id=msg.get("song_id"),
                             platform=msg.get("platform"),
+                            buffering=msg.get("buffering"),
                         )
+                    elif mtype == "preload_next":
+                        self.room.schedule_upcoming_preload_if_needed(lead_sec=45.0)
                     elif mtype == "ping":
-                        await ws.send_json({"type": "pong"})
+                        await ws.send_json({"type": "pong", "ts": time.time()})
             except WebSocketDisconnect:
                 pass
             except Exception as exc:
                 logger.debug(f"[MusicTogether] WS 连接关闭: {exc}")
             finally:
+                keepalive_task.cancel()
                 self.room.unregister_ws(ws)
 
         return app
@@ -1168,8 +1344,15 @@ class MusicTogetherPlugin(Star):
             lines.append("当前状态：空闲（尚未播放歌曲）")
             return "\n".join(lines)
 
+        if snap["is_playing"]:
+            status_desc = "正在播放"
+        elif snap.get("paused_at_text"):
+            dur_part = f"，已暂停 {snap['paused_duration_text']}" if snap.get("paused_duration_text") else ""
+            status_desc = f"已暂停（暂停于 {snap['paused_at_text']}{dur_part}）"
+        else:
+            status_desc = "已暂停"
         lines.append(
-            f"当前曲目：{'正在播放' if snap['is_playing'] else '已暂停'} 《{track['name']}》 - {track['artist']}"
+            f"当前曲目：{status_desc} 《{track['name']}》 - {track['artist']}"
             + (f"（专辑：{track['album']}）" if track.get("album") else "")
         )
         lines.append(f"实时进度：{snap['position_text']} / {snap['duration_text']}（song_id={track['id']}）")
@@ -1456,8 +1639,6 @@ class MusicTogetherPlugin(Star):
             )
         return f"不支持的推荐操作: {action}"
 
-    # ================= AstrBot 面板 API 注册 =================
-
     def _register_web_apis(self) -> None:
         register_fn = getattr(self.context, "register_web_api", None)
         if not callable(register_fn):
@@ -1465,6 +1646,7 @@ class MusicTogetherPlugin(Star):
         routes = (
             ("state", self.web_api_state, ["GET"], "获取一起听歌插件状态与设置"),
             ("settings", self.web_api_settings, ["POST"], "保存一起听歌插件设置"),
+            ("cache_clear", self.web_api_cache_clear, ["POST"], "手动清理服务端音频缓存"),
         )
         for path, handler, methods, desc in routes:
             try:
@@ -1544,6 +1726,15 @@ class MusicTogetherPlugin(Star):
         except Exception as exc:
             return error_response(f"保存设置失败: {exc}", status_code=500)
 
+    async def web_api_cache_clear(self):
+        try:
+            payload = await web_request.json(default={})
+            clear_all = bool(payload.get("clear_all", True)) if isinstance(payload, dict) else True
+            res = self.room.cleanup_audio_cache(clear_all=clear_all)
+            return json_response({"ok": True, **res, "settings": self._get_public_settings()})
+        except Exception as exc:
+            return error_response(f"清理缓存失败: {exc}", status_code=500)
+
     # ================= 生命周期与快捷聊天指令 =================
 
     @filter.on_astrbot_loaded()
@@ -1558,11 +1749,15 @@ class MusicTogetherPlugin(Star):
             self._auto_advance_task = asyncio.create_task(self._auto_advance_loop())
 
     async def _auto_advance_loop(self):
-        """后台兜底自动切歌守护：防止浏览器后台节流、锁屏或网络抖动漏掉 audio.ended 事件。"""
+        """后台兜底自动切歌 + 临近播完自动预加载下一首。
+        重要：当所有前端客户端均离线（online_clients == 0）时，冻结自动推进，防止断网重连期间房间自行空跑进度与切歌。
+        """
         while True:
             try:
                 await asyncio.sleep(2.0)
                 if not self.room.is_playing:
+                    continue
+                if not self.room.has_active_client():
                     continue
                 cur = self.room.current_track
                 if not cur:
@@ -1570,11 +1765,10 @@ class MusicTogetherPlugin(Star):
                 dur = self.room.effective_duration_sec()
                 if dur <= 2.0:
                     continue
-                # 给前端正常 ended 留 2.2 秒余量，超过总时长仍未切换则服务端自动推进到下一首
-                raw_elapsed = float(self.room.position_sec or 0.0) + max(
-                    0.0, time.time() - float(self.room.position_updated_at or time.time())
-                )
-                if raw_elapsed >= dur + 2.2:
+                # 歌曲临近结束时提前在服务端预热下一首音源/Apple无损解密/逐字歌词，并推送给前端预缓冲
+                self.room.schedule_upcoming_preload_if_needed()
+                # 仅在客户端处于正常连续播放（非缓冲停滞、非失联超时）且确实播到歌尾后，服务端才兜底推进到下一首
+                if self.room.can_server_auto_advance():
                     await self.room.next_track(
                         actor="自动连播",
                         ended_naturally=True,
@@ -1586,12 +1780,12 @@ class MusicTogetherPlugin(Star):
                 logger.debug(f"[MusicTogether] 后台自动切歌守护异常: {exc}")
 
     async def _cookie_sync_loop(self):
-        """后台定期轮询链接解析插件配置变化，并维护 Apple Music 原生无损引擎保活。"""
-        apple_keepalive_tick = 0
+        """后台定期轮询链接解析插件配置变化，并维护网易云 / QQ 音乐 / Apple Music 三平台账号与会话保活。"""
+        keepalive_tick = 0
         while True:
             try:
                 await asyncio.sleep(60.0)
-                apple_keepalive_tick += 1
+                keepalive_tick += 1
 
                 # 1) 同步链接解析插件刷新后的网易云 / QQ 音乐 Cookie
                 if self.room.import_cookie_from_link_parser:
@@ -1607,7 +1801,29 @@ class MusicTogetherPlugin(Star):
                         except Exception as exc:
                             logger.debug(f"[MusicTogether] 自动同步后刷新 {plat} 账号态失败: {exc}")
 
-                # 2) Apple Music 保活：若已保存登录态但 wrapper 守护意外退出则自动拉起；每 30 分钟轻触一次 storefront 保持会话活跃
+                # 2) QQ 音乐 musickey 提前静默续签与每 30 分钟会话巡检
+                qq_client = self.room.clients.get("qq")
+                if qq_client is not None and qq_client.has_login_cookie:
+                    try:
+                        if getattr(qq_client, "can_refresh_musickey", False) and qq_client.is_musickey_likely_expired():
+                            r_qq = await qq_client.refresh_musickey()
+                            if r_qq.get("ok"):
+                                self.room.persist_refreshed_platform_cookie("qq")
+                                await self.room.refresh_account(platform="qq")
+                        elif keepalive_tick % 30 == 0:
+                            await qq_client.get_account_status()
+                    except Exception as exc:
+                        logger.debug(f"[MusicTogether] QQ 音乐保活检测异常: {exc}")
+
+                # 3) 网易云每 30 分钟轻触账号接口保活
+                ne_client = self.room.clients.get("netease")
+                if ne_client is not None and ne_client.has_login_cookie and keepalive_tick % 30 == 0:
+                    try:
+                        await ne_client.get_account_status()
+                    except Exception as exc:
+                        logger.debug(f"[MusicTogether] 网易云保活检测异常: {exc}")
+
+                # 4) Apple Music 保活：若已保存登录态但 wrapper 守护意外退出则自动拉起；每 30 分钟轻触一次 storefront 保持会话活跃
                 apple_client = self.room.clients.get("apple")
                 if apple_client is not None and hasattr(apple_client, "wrapper"):
                     try:
@@ -1615,10 +1831,23 @@ class MusicTogetherPlugin(Star):
                         if w.has_saved_session() and not w.is_daemon_ready() and w.state not in ("logging_in", "waiting_2fa"):
                             await w.start_existing_session()
                             await self.room.refresh_account(platform="apple")
-                        elif apple_keepalive_tick % 30 == 0 and apple_client.has_login_cookie:
+                        elif keepalive_tick % 30 == 0 and apple_client.has_login_cookie:
                             await apple_client.get_account_status()
                     except Exception as exc:
                         logger.debug(f"[MusicTogether] Apple Music 保活检测异常: {exc}")
+
+                # 5) 定期按自定义时长/数量上限清理服务端音频缓存（每 10 分钟巡检一次）
+                if keepalive_tick % 10 == 0:
+                    try:
+                        res_prune = self.room.cleanup_audio_cache(clear_all=False)
+                        if res_prune.get("removed_audio") or res_prune.get("removed_meta"):
+                            freed_mb = float(res_prune.get("freed_bytes") or 0) / (1024 * 1024)
+                            logger.info(
+                                f"[MusicTogether] 自动清理音频缓存：删除 {res_prune.get('removed_audio', 0)} 首音频、"
+                                f"{res_prune.get('removed_meta', 0)} 个残留元数据，释放 {freed_mb:.1f} MB"
+                            )
+                    except Exception as exc:
+                        logger.debug(f"[MusicTogether] 自动清理音频缓存异常: {exc}")
             except asyncio.CancelledError:
                 return
             except Exception as exc:
@@ -1627,6 +1856,7 @@ class MusicTogetherPlugin(Star):
     async def _startup_refresh(self):
         await asyncio.sleep(1.0)
         try:
+            self.room.cleanup_audio_cache(clear_all=False)
             await self.room.refresh_all_accounts()
             await self._resolve_web_actor_name(force_qq_lookup=bool(str(self.config.get("web_actor_qq", "") or "").strip()))
             if self.room.current_track:
@@ -1649,6 +1879,8 @@ class MusicTogetherPlugin(Star):
             host=self.web_host,
             port=self.web_port,
             log_level="warning",
+            ws_ping_interval=20.0,
+            ws_ping_timeout=45.0,
         )
         self.server = uvicorn.Server(config)
         self.server.install_signal_handlers = lambda: None
@@ -1682,6 +1914,12 @@ class MusicTogetherPlugin(Star):
             self._cookie_sync_task.cancel()
         if self._init_task and not self._init_task.done():
             self._init_task.cancel()
+        if self._stream_session is not None and not self._stream_session.closed:
+            try:
+                await self._stream_session.close()
+            except Exception:
+                pass
+            self._stream_session = None
         if self.server is not None:
             self.server.should_exit = True
         if self._server_task and not self._server_task.done():
@@ -1707,11 +1945,17 @@ class MusicTogetherPlugin(Star):
         snap = self.room.build_snapshot(include_lyrics=False)
         cur = snap.get("current_track")
         plat_label = snap.get("platform_label") or self.room.platform_label
-        track_line = (
-            f"{'▶ 正在播放' if snap['is_playing'] else '⏸ 已暂停'}：《{cur['name']}》 - {cur['artist']} ({snap['position_text']}/{snap['duration_text']})"
-            if cur
-            else "当前暂无播放"
-        )
+        if cur:
+            if snap["is_playing"]:
+                p_status = "▶ 正在播放"
+            elif snap.get("paused_at_text"):
+                dur_part = f"，已暂停 {snap['paused_duration_text']}" if snap.get("paused_duration_text") else ""
+                p_status = f"⏸ 已暂停（暂停于 {snap['paused_at_text']}{dur_part}）"
+            else:
+                p_status = "⏸ 已暂停"
+            track_line = f"{p_status}：《{cur['name']}》 - {cur['artist']} ({snap['position_text']}/{snap['duration_text']})"
+        else:
+            track_line = "当前暂无播放"
         yield event.plain_result(
             f"♪ 一起听歌房（当前：{plat_label}）\n"
             f"- 网页地址：{self._get_player_url()}\n"

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+import re
 import time
 from datetime import datetime
 from pathlib import Path
@@ -156,6 +157,38 @@ def format_log_datetime(ts: float) -> str:
         return ""
 
 
+def format_paused_time(ts: float, *, now: float | None = None) -> str:
+    """将暂停时间戳格式化为清晰易读的本地时间（当天显示 HH:MM:SS，跨天附带日期）。"""
+    try:
+        val = float(ts or 0.0)
+        if val <= 0:
+            return ""
+        dt = datetime.fromtimestamp(val)
+        cur_dt = datetime.fromtimestamp(float(now if now is not None else time.time()))
+        if dt.date() == cur_dt.date():
+            return dt.strftime("%H:%M:%S")
+        if dt.year == cur_dt.year:
+            return dt.strftime("%m-%d %H:%M:%S")
+        return dt.strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return ""
+
+
+def format_duration_ago(seconds: float) -> str:
+    """将持续秒数格式化为简明中文时长（如 3 分钟、2 小时 15 分钟、1 天 3 小时）。"""
+    sec = max(0, int(seconds or 0))
+    if sec < 60:
+        return f"{sec} 秒"
+    mins, _ = divmod(sec, 60)
+    if mins < 60:
+        return f"{mins} 分钟"
+    hours, rem_mins = divmod(mins, 60)
+    if hours < 24:
+        return f"{hours} 小时 {rem_mins} 分钟" if rem_mins else f"{hours} 小时"
+    days, rem_hours = divmod(hours, 24)
+    return f"{days} 天 {rem_hours} 小时" if rem_hours else f"{days} 天"
+
+
 class _SafeFormatDict(dict):
     def __missing__(self, key: str) -> str:
         return "{" + key + "}"
@@ -167,7 +200,7 @@ DEFAULT_CONTEXT_PROMPT_TEMPLATE = """<music_together_live_status>
 当前播放进度：{position} / {duration}（曲目ID：{track_id}）
 播放设置：自动推荐续播{auto_recommend_text} ｜ 模式：{play_mode} ｜ 队列共 {queue_total} 首
 最近操作：{last_action}
-{recent_actions_block}{upcoming_block}{lyrics_block}提示：你可以自然聊聊正在听的歌与当前唱到的歌词；如需切换平台(网易云/QQ音乐/Apple Music)、查完整歌词/歌单/搜歌/点歌/切歌/暂停或开启推荐漫游，请直接调用 music_together_* 工具。
+{recent_actions_block}{upcoming_block}{lyrics_block}提示：若状态为「已暂停」，请结合暂停具体时间判断对方是刚刚暂停还是早已结束听歌，不要把很久前暂停的歌误当成正在听或刚中途停下；正在播放时可以自然聊聊歌曲与当前唱到的歌词；如需切换平台(网易云/QQ音乐/Apple Music)、查完整歌词/歌单/搜歌/点歌/切歌/暂停或开启推荐漫游，请直接调用 music_together_* 工具。
 </music_together_live_status>"""
 
 
@@ -192,6 +225,8 @@ class MusicRoomService:
         lyric_context_before: int = 2,
         lyric_context_after: int = 2,
         custom_context_prompt: str = "",
+        audio_cache_ttl_hours: int = 24,
+        audio_cache_max_files: int = 24,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -210,6 +245,8 @@ class MusicRoomService:
         self.lyric_context_before: int = max(0, min(30, int(lyric_context_before if lyric_context_before is not None else 2)))
         self.lyric_context_after: int = max(0, min(30, int(lyric_context_after if lyric_context_after is not None else 2)))
         self.custom_context_prompt: str = str(custom_context_prompt or "")
+        self.audio_cache_ttl_hours: int = max(0, min(8760, int(audio_cache_ttl_hours if audio_cache_ttl_hours is not None else 24)))
+        self.audio_cache_max_files: int = max(0, min(500, int(audio_cache_max_files if audio_cache_max_files is not None else 24)))
         self.action_logs: list[dict[str, Any]] = []
         self._last_natural_end_key: str = ""
         self._last_natural_end_at: float = 0.0
@@ -233,7 +270,11 @@ class MusicRoomService:
         self.clients: dict[str, Any] = {
             "netease": NeteaseClient(),
             "qq": QQMusicClient(),
-            "apple": AppleMusicClient(cache_dir=self.data_dir / "apple_audio_cache"),
+            "apple": AppleMusicClient(
+                cache_dir=self.data_dir / "apple_audio_cache",
+                audio_cache_ttl_hours=self.audio_cache_ttl_hours,
+                audio_cache_max_files=self.audio_cache_max_files,
+            ),
         }
         self.profiles: dict[str, dict[str, Any] | None] = {
             "netease": None,
@@ -272,6 +313,7 @@ class MusicRoomService:
         self.queue: list[dict[str, Any]] = []
         self.current_index: int = -1
         self.is_playing: bool = False
+        self.paused_at: float = 0.0
         self.position_sec: float = 0.0
         self.duration_sec: float = 0.0
         self.position_updated_at: float = time.time()
@@ -286,12 +328,22 @@ class MusicRoomService:
         self.last_activity_at: float = 0.0
         self.history: list[dict[str, Any]] = []
         self.current_lyrics: dict[str, Any] = {"song_id": "", "lines": [], "instrumental": False}
+        self._cross_lyric_cache: dict[str, dict[str, Any]] = {}
         self.current_stream_meta: dict[str, Any] = {}
         self._queue_version: int = 0
 
         self._lock = asyncio.Lock()
         self._ws_clients: set[Any] = set()
         self._state_version: int = 0
+        self._next_track_plan: dict[str, Any] | None = None
+        self._preloaded_key: str = ""
+        self._preload_inflight_key: str = ""
+        self._preload_task: asyncio.Task | None = None
+        self._last_ws_disconnect_at: float = 0.0
+        self._ever_had_ws_client: bool = False
+        self._last_client_progress_at: float = 0.0
+        self._client_buffering: bool = False
+        self._client_buffering_since: float = 0.0
 
         self._load_all_auth(import_from_link_parser=import_cookie_from_link_parser)
         self._load_state()
@@ -308,8 +360,11 @@ class MusicRoomService:
         lyric_context_before: int | None = None,
         lyric_context_after: int | None = None,
         custom_context_prompt: str | None = None,
+        audio_cache_ttl_hours: int | None = None,
+        audio_cache_max_files: int | None = None,
     ) -> dict[str, Any]:
         pruned = False
+        cache_changed = False
         if action_log_retention_minutes is not None:
             self.action_log_retention_minutes = max(0, min(525600, int(action_log_retention_minutes)))
             pruned = True
@@ -323,10 +378,57 @@ class MusicRoomService:
             self.lyric_context_after = max(0, min(30, int(lyric_context_after)))
         if custom_context_prompt is not None:
             self.custom_context_prompt = str(custom_context_prompt)
+        if audio_cache_ttl_hours is not None:
+            self.audio_cache_ttl_hours = max(0, min(8760, int(audio_cache_ttl_hours)))
+            cache_changed = True
+        if audio_cache_max_files is not None:
+            self.audio_cache_max_files = max(0, min(500, int(audio_cache_max_files)))
+            cache_changed = True
+        if cache_changed:
+            apple_client = self.clients.get("apple")
+            if apple_client is not None and hasattr(apple_client, "configure_audio_cache"):
+                apple_client.configure_audio_cache(
+                    ttl_hours=self.audio_cache_ttl_hours,
+                    max_files=self.audio_cache_max_files,
+                )
+            self.cleanup_audio_cache(clear_all=False)
         if pruned:
             self._prune_action_logs()
             self._save_action_logs()
         return self.get_runtime_preferences()
+
+    def get_audio_cache_stats(self) -> dict[str, Any]:
+        apple_client = self.clients.get("apple")
+        if apple_client is not None and hasattr(apple_client, "get_audio_cache_stats"):
+            return apple_client.get_audio_cache_stats()
+        return {
+            "audio_files": 0,
+            "meta_files": 0,
+            "total_bytes": 0,
+            "ttl_hours": self.audio_cache_ttl_hours,
+            "max_files": self.audio_cache_max_files,
+        }
+
+    def cleanup_audio_cache(self, *, clear_all: bool = False, now: float | None = None) -> dict[str, Any]:
+        apple_client = self.clients.get("apple")
+        if apple_client is None or not hasattr(apple_client, "prune_audio_cache"):
+            return {"removed_audio": 0, "removed_meta": 0, "freed_bytes": 0, "stats": self.get_audio_cache_stats()}
+        protect: set[str] = set()
+        # 无论自动清理还是手动清理，都默认保护正在播放与已预加载的下一首音频，避免把当前播放中的文件删掉导致播到一半卡顿/重解密
+        if self.platform == "apple":
+            if self.current_track:
+                sid = str(self.current_track.get("id") or "").strip()
+                if sid:
+                    protect.add(sid)
+            up = self.get_upcoming_preload_info()
+            if up and up.get("id"):
+                protect.add(str(up["id"]).strip())
+        res = apple_client.prune_audio_cache(
+            clear_all=clear_all,
+            protect_song_ids=protect,
+            now=now,
+        )
+        return {**res, "stats": apple_client.get_audio_cache_stats()}
 
     def get_runtime_preferences(self) -> dict[str, Any]:
         return {
@@ -337,6 +439,9 @@ class MusicRoomService:
             "lyric_context_after": self.lyric_context_after,
             "custom_context_prompt": self.custom_context_prompt,
             "default_context_prompt": DEFAULT_CONTEXT_PROMPT_TEMPLATE,
+            "audio_cache_ttl_hours": self.audio_cache_ttl_hours,
+            "audio_cache_max_files": self.audio_cache_max_files,
+            "audio_cache_stats": self.get_audio_cache_stats(),
         }
 
     def _load_action_logs(self) -> None:
@@ -799,6 +904,25 @@ class MusicRoomService:
                     self.platform, data.get("quality"), default=self.platform_qualities[self.platform]
                 )
             self.default_quality = self.platform_qualities[self.platform]
+            saved_paused_at = float(data.get("paused_at") or 0.0)
+            saved_last_activity_at = float(data.get("last_activity_at") or 0.0)
+            saved_updated_at = float(data.get("updated_at") or 0.0)
+            if saved_paused_at > 0:
+                self.paused_at = saved_paused_at
+            elif saved_last_activity_at > 0:
+                self.paused_at = saved_last_activity_at
+            elif saved_updated_at > 0 and self.current_track:
+                self.paused_at = saved_updated_at
+            if saved_last_activity_at > 0:
+                self.last_activity_at = saved_last_activity_at
+            elif self.paused_at > 0:
+                self.last_activity_at = self.paused_at
+            saved_last_action_by = str(data.get("last_action_by") or "").strip()
+            saved_last_action_note = str(data.get("last_action_note") or "").strip()
+            if saved_last_action_by:
+                self.last_action_by = saved_last_action_by
+            if saved_last_action_note:
+                self.last_action_note = saved_last_action_note
         except Exception as exc:
             logger.warning(f"[MusicTogether] 读取播放状态失败: {exc}")
 
@@ -820,6 +944,10 @@ class MusicRoomService:
                 "quality": self.default_quality,
                 "platform_qualities": dict(self.platform_qualities),
                 "history": self.history[:60],
+                "paused_at": self.paused_at,
+                "last_activity_at": self.last_activity_at,
+                "last_action_by": self.last_action_by,
+                "last_action_note": self.last_action_note,
                 "updated_at": time.time(),
             }
             self.state_file.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -845,7 +973,9 @@ class MusicRoomService:
                 }
             # 保存旧平台进度与队列，并暂停当前播放避免切平台后突然出声或冲突
             self._sync_active_to_platform_bucket()
+            now_ts = time.time()
             self.is_playing = False
+            self.paused_at = now_ts
             self.platform = target
             self.default_quality = self.platform_qualities.get(
                 target, normalize_platform_quality(target, self.default_quality, default="lossless")
@@ -854,7 +984,7 @@ class MusicRoomService:
             self._restore_platform_bucket(target)
             self.current_lyrics = {"song_id": "", "lines": [], "instrumental": False}
             self.current_stream_meta = {}
-            self.last_activity_at = time.time()
+            self.last_activity_at = now_ts
             self.last_action_by = actor
             self.last_action_note = f"{actor}切换到了 {self.platform_label}"
             self._record_action_log(
@@ -1129,9 +1259,55 @@ class MusicRoomService:
             return self.queue[self.current_index]
         return None
 
+    def has_active_client(self) -> bool:
+        return bool(self._ws_clients)
+
+    def should_freeze_progress(self, now: float | None = None) -> bool:
+        """若曾有在线客户端连接过但当前已全部断线，或在线客户端正在缓冲/弱网停滞，则冻结服务端估算进度与自动推进，避免房间空跑或中途误切歌。"""
+        if not self.is_playing:
+            return True
+        if self._ws_clients:
+            if self._client_buffering:
+                return True
+            ts = time.time() if now is None else float(now)
+            # 若在线客户端已超过 8 秒未上报播放进度（例如音频卡在缓冲或后台网络抖动），暂停自由估算，避免进度跑飞并误切歌
+            if self._last_client_progress_at > 0 and (ts - self._last_client_progress_at) > 8.0:
+                return True
+            return False
+        if not self._ever_had_ws_client:
+            return False
+        ts = time.time() if now is None else float(now)
+        # 断线后立刻不再推进
+        if self._last_ws_disconnect_at > 0 and (ts - self._last_ws_disconnect_at) >= 0.0:
+            return True
+        return True
+
+    def can_server_auto_advance(self, now: float | None = None) -> bool:
+        """判断当前是否允许服务端兜底自动切歌：必须有活跃客户端、客户端未在缓冲、且距最后一次有效进度上报未超时。"""
+        if not self.is_playing or not self.has_active_client():
+            return False
+        if self._client_buffering:
+            return False
+        dur = self.effective_duration_sec()
+        if dur <= 2.0:
+            return False
+        ts = time.time() if now is None else float(now)
+        # 如果客户端最近上报的真实播放位置离结尾还差超过 12 秒，说明客户端并未播到歌尾（大概率卡在缓冲或网络停滞），绝不能由服务端越权切歌
+        if self._last_client_progress_at > 0:
+            since_report = ts - self._last_client_progress_at
+            if since_report > 10.0 and float(self.position_sec or 0.0) < max(0.0, dur - 12.0):
+                return False
+        elif float(self.position_sec or 0.0) <= 0.1 and (ts - float(self.position_updated_at or ts)) >= dur:
+            # 切歌后客户端一直没回报过任何真实播放进度（一直加载失败或缓冲中），不要空跑整首歌后误切
+            return False
+        raw_elapsed = float(self.position_sec or 0.0) + max(
+            0.0, ts - float(self.position_updated_at or ts)
+        )
+        return raw_elapsed >= dur + 3.0
+
     def estimated_position_sec(self) -> float:
         pos = float(self.position_sec or 0.0)
-        if self.is_playing:
+        if self.is_playing and not self.should_freeze_progress():
             elapsed = max(0.0, time.time() - float(self.position_updated_at or time.time()))
             pos += elapsed
         dur = self.effective_duration_sec()
@@ -1269,6 +1445,14 @@ class MusicRoomService:
             "current_track": track,
             "current_track_liked": self.is_track_liked(track),
             "is_playing": self.is_playing,
+            "paused_at": 0.0 if self.is_playing else self.paused_at,
+            "paused_at_text": "" if self.is_playing else format_paused_time(self.paused_at),
+            "paused_at_datetime": "" if self.is_playing else format_log_datetime(self.paused_at),
+            "paused_duration_text": (
+                ""
+                if self.is_playing or not self.paused_at
+                else format_duration_ago(max(0.0, time.time() - self.paused_at))
+            ),
             "position_sec": pos,
             "position_text": format_mmss(pos),
             "duration_sec": dur,
@@ -1297,6 +1481,7 @@ class MusicRoomService:
             "preferences": self.get_runtime_preferences(),
             "stream_meta": self.current_stream_meta,
             "lyric_window": lyric_win,
+            "upcoming_preload": self.get_upcoming_preload_info(),
             "queue": queue_payload,
             "queue_total": total_q,
             "queue_window_offset": queue_window_offset,
@@ -1307,10 +1492,251 @@ class MusicRoomService:
         return snap
 
     def register_ws(self, ws: Any) -> None:
+        was_empty = not self._ws_clients
         self._ws_clients.add(ws)
+        self._ever_had_ws_client = True
+        self._last_ws_disconnect_at = 0.0
+        # 断线冻结期间重新连上时，刷新位置基准时间戳，避免把断线空窗期一次性累加进当前进度
+        if was_empty and self.is_playing:
+            self.position_updated_at = time.time()
+            self._client_buffering = False
+            self._client_buffering_since = 0.0
 
     def unregister_ws(self, ws: Any) -> None:
         self._ws_clients.discard(ws)
+        if not self._ws_clients and self._ever_had_ws_client:
+            now_ts = time.time()
+            # 在最后一个客户端断线的瞬间定格当前进度，防止断网期间服务端空跑进度或自动切歌
+            if self.is_playing:
+                if not self._client_buffering and not (
+                    self._last_client_progress_at > 0 and (now_ts - self._last_client_progress_at) > 8.0
+                ):
+                    pos = float(self.position_sec or 0.0) + max(0.0, now_ts - float(self.position_updated_at or now_ts))
+                    dur = self.effective_duration_sec()
+                    if dur > 0:
+                        pos = min(pos, dur)
+                    self.position_sec = round(max(0.0, pos), 2)
+                self.position_updated_at = now_ts
+            self._last_ws_disconnect_at = now_ts
+            self._client_buffering = False
+            self._client_buffering_since = 0.0
+
+    def _reset_client_progress_tracking(self) -> None:
+        self._last_client_progress_at = 0.0
+        self._client_buffering = False
+        self._client_buffering_since = 0.0
+
+    def _invalidate_next_preload_plan(self) -> None:
+        self._next_track_plan = None
+        self._preloaded_key = ""
+
+    def _plan_next_track_locked(self, *, ended_naturally: bool = True) -> dict[str, Any] | None:
+        """在不改变当前播放的前提下，确定接下来要播的下一首计划（供提前预加载与正式切歌复用）。"""
+        if not self.queue:
+            return None
+        cur = self.current_track
+        cur_id = str((cur or {}).get("id") or "")
+        if ended_naturally and self.play_mode == "repeat_one":
+            if 0 <= self.current_index < len(self.queue):
+                return {
+                    "platform": self.platform,
+                    "from_index": self.current_index,
+                    "from_song_id": cur_id,
+                    "play_mode": self.play_mode,
+                    "queue_version": self._queue_version,
+                    "target_index": self.current_index,
+                    "target_id": cur_id,
+                    "replay": True,
+                }
+            return None
+
+        # 如果已有针对当前曲目且队列版本/播放模式未变的预选计划，直接复用，保证预加载的那首就是马上要切的那首
+        plan = self._next_track_plan
+        if (
+            isinstance(plan, dict)
+            and plan.get("platform") == self.platform
+            and plan.get("from_index") == self.current_index
+            and plan.get("from_song_id") == cur_id
+            and plan.get("play_mode") == self.play_mode
+            and plan.get("queue_version") == self._queue_version
+        ):
+            t_idx = int(plan.get("target_index", -1))
+            if 0 <= t_idx < len(self.queue) and str(self.queue[t_idx].get("id") or "") == str(plan.get("target_id") or ""):
+                return plan
+
+        target_idx = -1
+        if self.play_mode == "shuffle" and len(self.queue) > 1:
+            recent_set = {str(h.get("id") or "") for h in self.history[: max(len(self.queue), 12)]}
+            unheard = [
+                i
+                for i in range(len(self.queue))
+                if i != self.current_index and str(self.queue[i].get("id") or "") not in recent_set
+            ]
+            if unheard:
+                target_idx = random.choice(unheard)
+            elif not self.auto_recommend:
+                choices = [i for i in range(len(self.queue)) if i != self.current_index]
+                if choices:
+                    target_idx = random.choice(choices)
+            else:
+                return None  # 需要拉取新一轮自动推荐，交由 preload_upcoming_track 异步补队列后再锁定
+        elif len(self.queue) == 1:
+            if self.auto_recommend:
+                return None
+            target_idx = 0
+        else:
+            nxt = self.current_index + 1
+            if nxt >= len(self.queue):
+                if self.auto_recommend:
+                    return None
+                target_idx = 0
+            else:
+                target_idx = nxt
+
+        if target_idx < 0 or target_idx >= len(self.queue):
+            return None
+        target_track = self.queue[target_idx]
+        new_plan = {
+            "platform": self.platform,
+            "from_index": self.current_index,
+            "from_song_id": cur_id,
+            "play_mode": self.play_mode,
+            "queue_version": self._queue_version,
+            "target_index": target_idx,
+            "target_id": str(target_track.get("id") or ""),
+            "replay": (str(target_track.get("id") or "") == cur_id),
+        }
+        self._next_track_plan = new_plan
+        return new_plan
+
+    def get_upcoming_preload_info(self) -> dict[str, Any] | None:
+        """返回已锁定且可供前端提前缓冲的下一首摘要。"""
+        plan = self._next_track_plan
+        if not isinstance(plan, dict):
+            return None
+        cur = self.current_track
+        cur_id = str((cur or {}).get("id") or "")
+        if (
+            plan.get("platform") != self.platform
+            or plan.get("from_index") != self.current_index
+            or plan.get("from_song_id") != cur_id
+            or plan.get("play_mode") != self.play_mode
+            or plan.get("queue_version") != self._queue_version
+        ):
+            return None
+        t_idx = int(plan.get("target_index", -1))
+        if not (0 <= t_idx < len(self.queue)):
+            return None
+        t = self.queue[t_idx]
+        tid = str(t.get("id") or "")
+        if not tid or tid != str(plan.get("target_id") or ""):
+            return None
+        t_plat = normalize_platform(t.get("platform"), default=self.platform)
+        req_q = self.platform_qualities.get(t_plat, self.default_quality)
+        key = f"{t_plat}:{tid}:{req_q}"
+        return {
+            "id": tid,
+            "platform": t_plat,
+            "name": str(t.get("name") or ""),
+            "artist": str(t.get("artist") or ""),
+            "quality": req_q,
+            "index": t_idx,
+            "ready": (self._preloaded_key == key),
+            "replay": bool(plan.get("replay")),
+            "local_only": bool(t.get("local_only")),
+        }
+
+    async def preload_upcoming_track(self) -> dict[str, Any]:
+        """当当前歌曲快播完时，提前确定下一首并预热音源、Apple无损解密缓存与逐字歌词，再通知前端预缓冲。"""
+        target_track: dict[str, Any] | None = None
+        target_plat = self.platform
+        target_quality = self.default_quality
+        preload_key = ""
+        queue_appended = False
+
+        async with self._lock:
+            cur = self.current_track
+            if not cur or not self.is_playing:
+                return {"ok": False, "skipped": "not_playing"}
+            plan = self._plan_next_track_locked(ended_naturally=True)
+            if plan is None and self.auto_recommend:
+                seed_id = str(cur.get("id") or "")
+                rec = await self._fetch_auto_recommend_batch(seed_song_id=seed_id, limit=6)
+                if rec:
+                    self.queue.extend(rec)
+                    self.queue = self.queue[-self.MAX_QUEUE_SIZE :]
+                    self._queue_version += 1
+                    queue_appended = True
+                    plan = self._plan_next_track_locked(ended_naturally=True)
+            if not plan:
+                return {"ok": False, "skipped": "no_plan"}
+            if plan.get("replay"):
+                return {"ok": True, "skipped": "replay_same"}
+            t_idx = int(plan.get("target_index", -1))
+            if not (0 <= t_idx < len(self.queue)):
+                return {"ok": False, "skipped": "invalid_index"}
+            if self._is_stub_track(self.queue[t_idx]):
+                await self._hydrate_queue_indices([t_idx])
+            target_track = dict(self.queue[t_idx])
+            tid = str(target_track.get("id") or "")
+            if not tid:
+                return {"ok": False, "skipped": "empty_id"}
+            target_plat = normalize_platform(target_track.get("platform"), default=self.platform)
+            target_quality = self.platform_qualities.get(target_plat, self.default_quality)
+            preload_key = f"{target_plat}:{tid}:{target_quality}"
+            if self._preloaded_key == preload_key or self._preload_inflight_key == preload_key:
+                return {"ok": True, "already_ready": self._preloaded_key == preload_key, "upcoming": self.get_upcoming_preload_info()}
+            self._preload_inflight_key = preload_key
+
+        try:
+            client = self.get_client(target_plat)
+            tid = str(target_track.get("id") or "")
+            if target_plat == "qq" and isinstance(client, QQMusicClient) and tid not in client._track_detail_cache:
+                client._track_detail_cache[tid] = dict(target_track)
+            if not target_track.get("local_only"):
+                await asyncio.gather(
+                    self.get_enhanced_lyrics(target_plat, tid, track=target_track),
+                    client.get_song_url(tid, level=target_quality),
+                    return_exceptions=True,
+                )
+            async with self._lock:
+                self._preloaded_key = preload_key
+                info = self.get_upcoming_preload_info()
+            if queue_appended:
+                await self.broadcast_state(event_type="state", extra={"preloaded": info})
+            elif info:
+                await self.broadcast_state(event_type="preload_ready", extra={"upcoming": info})
+            return {"ok": True, "upcoming": info}
+        finally:
+            if self._preload_inflight_key == preload_key:
+                self._preload_inflight_key = ""
+
+    def schedule_upcoming_preload_if_needed(self, *, lead_sec: float = 35.0) -> bool:
+        """在歌曲临近结束时（默认剩余 <= 35 秒，Apple Music 等需解密平台提前 45 秒）触发后台预热下一首。"""
+        if not self.is_playing or self.should_freeze_progress():
+            return False
+        cur = self.current_track
+        if not cur:
+            return False
+        dur = self.effective_duration_sec()
+        if dur <= 12.0:
+            return False
+        pos = self.estimated_position_sec()
+        remaining = dur - pos
+        effective_lead = max(lead_sec, 45.0) if self.platform == "apple" else lead_sec
+        if remaining > effective_lead or remaining < 0.8:
+            return False
+        if self._preload_task and not self._preload_task.done():
+            return False
+        up = self.get_upcoming_preload_info()
+        if up and up.get("ready"):
+            return False
+        try:
+            loop = asyncio.get_running_loop()
+            self._preload_task = loop.create_task(self.preload_upcoming_track())
+            return True
+        except RuntimeError:
+            return False
 
     async def broadcast_state(self, *, event_type: str = "state", extra: dict[str, Any] | None = None) -> None:
         self._state_version += 1
@@ -1333,7 +1759,473 @@ class MusicRoomService:
 
     # ================= 核心播放控制 =================
 
+    @staticmethod
+    def _lyrics_has_word_timing(lyrics: dict[str, Any] | None) -> bool:
+        if not isinstance(lyrics, dict):
+            return False
+        lines = lyrics.get("lines")
+        if not isinstance(lines, list) or not lines:
+            return False
+        return any(isinstance(line, dict) and isinstance(line.get("words"), list) and len(line["words"]) >= 2 for line in lines)
+
+    @staticmethod
+    def _clean_match_title(raw: str) -> str:
+        s = str(raw or "").strip().lower()
+        # 去掉常见括号附注（如 (《沧元图3》动画...) / （Live）/ [伴奏]）
+        s = re.sub(r"[\(（\[【][^\)）\]】]{1,80}[\)）\]】]", " ", s)
+        # 去掉中文书名号及常见标点空白
+        s = re.sub(r"[《》<>\"'‘’“”·•・,，。!！?？:：;；/\\\-_|~～\s]+", "", s)
+        return s
+
+    @staticmethod
+    def _clean_match_artist(raw: str) -> set[str]:
+        s = str(raw or "").strip().lower()
+        if not s:
+            return set()
+        parts = re.split(r"[/、,&，;；]+|\b(?:feat\.?|ft\.?|x)\b", s)
+        out: set[str] = set()
+        for p in parts:
+            cleaned = re.sub(r"[\(（\[【][^\)）\]】]{1,40}[\)）\]】]", "", p)
+            cleaned = re.sub(r"[\s·•・\-_'\".]+", "", cleaned)
+            if cleaned:
+                out.add(cleaned)
+        return out
+
+    @classmethod
+    def _score_cross_platform_candidate(
+        cls,
+        target_name: str,
+        target_artist: str,
+        target_dur_sec: float,
+        cand: dict[str, Any],
+    ) -> float:
+        cand_name_raw = str(cand.get("name") or "")
+        cand_artist_raw = str(cand.get("artist") or "")
+        t_title = cls._clean_match_title(target_name)
+        c_title = cls._clean_match_title(cand_name_raw)
+        if not t_title or not c_title:
+            return -1.0
+
+        # 排除明显不匹配的版本（目标不含伴奏/DJ/Live/翻唱/钢琴版/纯音乐，而候选包含）
+        t_lower = str(target_name or "").lower()
+        c_lower = cand_name_raw.lower()
+        for tag in ("伴奏", "instrumental", "karaoke", "dj版", "dj ", " live", "(live", "（live", "纯音乐", "钢琴版", "cover", "翻唱"):
+            if tag in c_lower and tag not in t_lower:
+                return -1.0
+
+        title_score = 0.0
+        if c_title == t_title:
+            title_score = 60.0
+        elif t_title in c_title or c_title in t_title:
+            shorter = min(len(t_title), len(c_title))
+            longer = max(len(t_title), len(c_title))
+            if shorter >= 2 and shorter / longer >= 0.5:
+                title_score = 45.0 * (shorter / longer)
+            else:
+                return -1.0
+        else:
+            return -1.0
+
+        score = title_score
+        t_artists = cls._clean_match_artist(target_artist)
+        c_artists = cls._clean_match_artist(cand_artist_raw)
+        if t_artists and c_artists:
+            matched_artist = False
+            for ta in t_artists:
+                for ca in c_artists:
+                    if ta == ca or (min(len(ta), len(ca)) >= 2 and (ta in ca or ca in ta)):
+                        matched_artist = True
+                        break
+                if matched_artist:
+                    break
+            if matched_artist:
+                score += 30.0
+            else:
+                # 英文拼音译名（如 Apple 的 "Xuan Shang" vs 国内的 "玄觞"）允许靠曲名精确+时长相近通过，仅轻微扣分
+                t_is_ascii = all(ord(ch) < 128 for ch in "".join(t_artists))
+                c_is_ascii = all(ord(ch) < 128 for ch in "".join(c_artists))
+                if t_is_ascii != c_is_ascii:
+                    score += 8.0
+                else:
+                    score -= 12.0
+
+        cand_dur = float(cand.get("duration_sec") or 0.0)
+        if not cand_dur and cand.get("duration_ms"):
+            cand_dur = float(cand.get("duration_ms") or 0.0) / 1000.0
+        if target_dur_sec > 20 and cand_dur > 20:
+            diff = abs(target_dur_sec - cand_dur)
+            if diff <= 1.5:
+                score += 24.0
+            elif diff <= 3.0:
+                score += 18.0
+            elif diff <= 6.0:
+                score += 8.0
+            elif diff <= 10.0:
+                score += 1.0
+            elif diff > 12.0:
+                return -1.0
+        elif target_dur_sec > 20 and cand_dur <= 20:
+            # 候选未提供时长时稍作扣分，优先让已核对时长的同版排在前面
+            score -= 6.0
+
+        return score
+
+    @staticmethod
+    def _estimate_lyric_alignment_offset(
+        base_lines: list[dict[str, Any]],
+        cand_lines: list[dict[str, Any]],
+    ) -> tuple[float, int, float]:
+        """对比原平台与补词平台的相同歌词行，计算时间偏移中位数（秒）、匹配行数与去偏移后的离散误差中位数（MAD，秒）。"""
+        if not base_lines or not cand_lines:
+            return 0.0, 0, 999.0
+
+        def _norm_line(t: str) -> str:
+            return re.sub(r"[\s,，。!！?？:：;；·•\-—~～'\"‘’“”()（）\[\]【】]+", "", str(t or "").lower())
+
+        cand_map: dict[str, list[float]] = {}
+        for cl in cand_lines:
+            key = _norm_line(cl.get("text", ""))
+            if len(key) >= 4:
+                cand_map.setdefault(key, []).append(float(cl.get("time_sec") or 0.0))
+
+        diffs: list[float] = []
+        for bl in base_lines:
+            key = _norm_line(bl.get("text", ""))
+            if len(key) < 4 or key not in cand_map:
+                continue
+            bt = float(bl.get("time_sec") or 0.0)
+            best_dt = min((bt - ct for ct in cand_map[key]), key=lambda d: abs(d))
+            if abs(best_dt) <= 12.0:
+                diffs.append(best_dt)
+
+        if not diffs:
+            return 0.0, 0, 999.0
+        diffs.sort()
+        median_dt = diffs[len(diffs) // 2]
+        abs_devs = sorted(abs(d - median_dt) for d in diffs)
+        mad_sec = abs_devs[len(abs_devs) // 2]
+        # 仅保留 <=0.08s 的极小误差不微移；此前 0.35s 阈值会导致逐字进度肉眼可感偏移
+        if abs(median_dt) <= 0.08:
+            return 0.0, len(diffs), round(mad_sec, 3)
+        return round(median_dt, 3), len(diffs), round(mad_sec, 3)
+
+    @staticmethod
+    def _estimate_word_timing_coverage(lyrics: dict[str, Any] | None) -> float:
+        """计算逐字歌词覆盖率（带有效 words 的非空歌词行占比），用于优先选择更完整的逐字源。"""
+        if not isinstance(lyrics, dict):
+            return 0.0
+        lines = [ln for ln in (lyrics.get("lines") or []) if isinstance(ln, dict) and str(ln.get("text") or "").strip()]
+        if not lines:
+            return 0.0
+        word_lines = sum(1 for ln in lines if isinstance(ln.get("words"), list) and len(ln["words"]) >= 2)
+        return word_lines / len(lines)
+
+    @staticmethod
+    def _align_word_lines_to_base_lines(
+        base_lines: list[dict[str, Any]],
+        cand_lyrics: dict[str, Any],
+        global_offset_sec: float,
+    ) -> dict[str, Any]:
+        """先应用全局偏移，再对与原平台精确匹配但存在轻微局部漂移的歌词行按行做小幅校准。"""
+        shifted = MusicRoomService._shift_lyrics_timing(cand_lyrics, global_offset_sec)
+        if not base_lines:
+            return shifted
+
+        def _norm_line(t: str) -> str:
+            return re.sub(r"[\s,，。!！?？:：;；·•\-—~～'\"‘’“”()（）\[\]【】]+", "", str(t or "").lower())
+
+        base_map: dict[str, list[float]] = {}
+        for bl in base_lines:
+            key = _norm_line(bl.get("text", ""))
+            if len(key) >= 4:
+                base_map.setdefault(key, []).append(float(bl.get("time_sec") or 0.0))
+
+        aligned_lines: list[dict[str, Any]] = []
+        for row in shifted.get("lines") or []:
+            if not isinstance(row, dict):
+                continue
+            new_row = dict(row)
+            key = _norm_line(row.get("text", ""))
+            if len(key) >= 4 and key in base_map:
+                ct = float(row.get("time_sec") or 0.0)
+                best_dt = min((bt - ct for bt in base_map[key]), key=lambda d: abs(d))
+                # 若单行在全局偏移后仍有 0.12s ~ 1.8s 的局部偏差，按该行起点微调，同时保持该行内部逐字相对时长不变
+                if 0.12 <= abs(best_dt) <= 1.8:
+                    delta_ms = int(round(best_dt * 1000))
+                    t_ms = max(0, int(row.get("time_ms") or round(ct * 1000)) + delta_ms)
+                    new_row["time_ms"] = t_ms
+                    new_row["time_sec"] = round(t_ms / 1000.0, 3)
+                    if row.get("end_ms") or row.get("end_sec"):
+                        e_ms = max(t_ms, int(row.get("end_ms") or round(float(row.get("end_sec") or 0.0) * 1000)) + delta_ms)
+                        new_row["end_ms"] = e_ms
+                        new_row["end_sec"] = round(e_ms / 1000.0, 3)
+                    if isinstance(row.get("words"), list):
+                        new_words: list[dict[str, Any]] = []
+                        for w in row["words"]:
+                            if not isinstance(w, dict):
+                                continue
+                            nw = dict(w)
+                            ws_ms = max(0, int(w.get("start_ms") or round(float(w.get("start_sec") or 0.0) * 1000)) + delta_ms)
+                            we_ms = max(ws_ms, int(w.get("end_ms") or round(float(w.get("end_sec") or 0.0) * 1000)) + delta_ms)
+                            nw["start_ms"] = ws_ms
+                            nw["end_ms"] = we_ms
+                            nw["start_sec"] = round(ws_ms / 1000.0, 3)
+                            nw["end_sec"] = round(we_ms / 1000.0, 3)
+                            new_words.append(nw)
+                        new_row["words"] = new_words
+            aligned_lines.append(new_row)
+        out = dict(shifted)
+        out["lines"] = aligned_lines
+        return out
+
+    @staticmethod
+    def _shift_lyrics_timing(lyrics: dict[str, Any], offset_sec: float) -> dict[str, Any]:
+        if abs(offset_sec) <= 0.05:
+            return lyrics
+        offset_ms = int(round(offset_sec * 1000))
+        shifted_lines: list[dict[str, Any]] = []
+        for row in lyrics.get("lines") or []:
+            if not isinstance(row, dict):
+                continue
+            new_row = dict(row)
+            t_ms = max(0, int(row.get("time_ms") or round(float(row.get("time_sec") or 0.0) * 1000)) + offset_ms)
+            new_row["time_ms"] = t_ms
+            new_row["time_sec"] = round(t_ms / 1000.0, 3)
+            if row.get("end_ms") or row.get("end_sec"):
+                e_ms = max(t_ms, int(row.get("end_ms") or round(float(row.get("end_sec") or 0.0) * 1000)) + offset_ms)
+                new_row["end_ms"] = e_ms
+                new_row["end_sec"] = round(e_ms / 1000.0, 3)
+            if isinstance(row.get("words"), list):
+                new_words: list[dict[str, Any]] = []
+                for w in row["words"]:
+                    if not isinstance(w, dict):
+                        continue
+                    nw = dict(w)
+                    ws_ms = max(0, int(w.get("start_ms") or round(float(w.get("start_sec") or 0.0) * 1000)) + offset_ms)
+                    we_ms = max(ws_ms, int(w.get("end_ms") or round(float(w.get("end_sec") or 0.0) * 1000)) + offset_ms)
+                    nw["start_ms"] = ws_ms
+                    nw["end_ms"] = we_ms
+                    nw["start_sec"] = round(ws_ms / 1000.0, 3)
+                    nw["end_sec"] = round(we_ms / 1000.0, 3)
+                    new_words.append(nw)
+                new_row["words"] = new_words
+            shifted_lines.append(new_row)
+        out = dict(lyrics)
+        out["lines"] = shifted_lines
+        return out
+
+    async def get_enhanced_lyrics(
+        self,
+        platform: str,
+        song_id: str,
+        *,
+        track: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """获取歌词；若 Apple Music 仅返回逐行歌词或无歌词，自动跨平台向 QQ音乐 / 网易云补全逐字或时间轴歌词。"""
+        plat = normalize_platform(platform, default=self.platform)
+        sid = str(song_id or "").strip()
+        if not sid:
+            return {"song_id": sid, "lines": [], "instrumental": False}
+
+        cache_key = f"{plat}:{sid}"
+        cached = self._cross_lyric_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        client = self.get_client(plat)
+        base_lyrics = await client.get_lyrics(sid)
+        if not isinstance(base_lyrics, dict):
+            base_lyrics = {"song_id": sid, "lines": [], "instrumental": False}
+
+        # 已有逐字歌词或明确为纯音乐，直接返回
+        if self._lyrics_has_word_timing(base_lyrics) or base_lyrics.get("instrumental"):
+            return base_lyrics
+
+        # 仅在 Apple Music 缺逐字/无歌词时跨平台兜底，减少多余请求
+        if plat != "apple":
+            return base_lyrics
+
+        meta = dict(track) if isinstance(track, dict) else None
+        if not meta:
+            if self.current_track and str(self.current_track.get("id") or "") == sid:
+                meta = dict(self.current_track)
+            else:
+                for q_item in self.queue:
+                    if str(q_item.get("id") or "") == sid and q_item.get("name"):
+                        meta = dict(q_item)
+                        break
+        if not meta and hasattr(client, "_track_detail_cache") and sid in client._track_detail_cache:
+            meta = dict(client._track_detail_cache[sid])
+        if not meta and hasattr(client, "get_song_detail"):
+            try:
+                details = await asyncio.wait_for(client.get_song_detail([sid]), timeout=4.0)
+                if details:
+                    meta = dict(details[0])
+            except Exception:
+                meta = None
+
+        target_name = str((meta or {}).get("name") or "").strip()
+        target_artist = str((meta or {}).get("artist") or "").strip()
+        target_dur = float((meta or {}).get("duration_sec") or 0.0)
+        if not target_dur and (meta or {}).get("duration_ms"):
+            target_dur = float((meta or {}).get("duration_ms") or 0.0) / 1000.0
+        # 若队列/详情未带时长，尝试从当前播放器已知时长补齐，避免跳过时长核对
+        if target_dur <= 20 and self.current_track and str(self.current_track.get("id") or "") == sid and self.duration_sec > 20:
+            target_dur = float(self.duration_sec)
+
+        if not target_name:
+            return base_lyrics
+
+        base_lines = base_lyrics.get("lines") or []
+        clean_title_query = re.sub(r"[\(（\[【][^\)）\]】]{1,80}[\)）\]】]", " ", target_name).strip() or target_name
+        # 优先用纯歌名搜，避免 Apple Music 的英文拼音歌手名（如 Xuan Shang）导致中文平台搜索为空
+        search_queries = [clean_title_query]
+        if target_artist and not all(ord(ch) < 128 for ch in target_artist.replace(" ", "")):
+            search_queries.insert(0, f"{clean_title_query} {target_artist}".strip())
+
+        best_word_payload: dict[str, Any] | None = None
+        best_word_rank: float = -1e9
+        best_line_payload: dict[str, Any] | None = None
+        best_line_rank: float = -1e9
+
+        async def _probe_platform(
+            fallback_plat: str,
+        ) -> tuple[tuple[float, dict[str, Any]] | None, tuple[float, dict[str, Any]] | None]:
+            fb_client = self.clients.get(fallback_plat)
+            if fb_client is None or not hasattr(fb_client, "search_songs") or not hasattr(fb_client, "get_lyrics"):
+                return None, None
+            scored_candidates: list[tuple[float, dict[str, Any]]] = []
+            seen_ids: set[str] = set()
+            for q in search_queries:
+                try:
+                    results = await asyncio.wait_for(fb_client.search_songs(q, limit=6), timeout=4.5)
+                except Exception:
+                    results = []
+                for cand in results or []:
+                    cid = str(cand.get("id") or "").strip()
+                    if not cid or cid in seen_ids:
+                        continue
+                    seen_ids.add(cid)
+                    sc = self._score_cross_platform_candidate(target_name, target_artist, target_dur, cand)
+                    if sc >= 55.0:
+                        scored_candidates.append((sc, cand))
+                if scored_candidates and max(s for s, _ in scored_candidates) >= 85.0:
+                    break
+            if not scored_candidates:
+                return None, None
+            scored_candidates.sort(key=lambda item: item[0], reverse=True)
+
+            word_best: tuple[float, dict[str, Any]] | None = None
+            line_best: tuple[float, dict[str, Any]] | None = None
+            for sc, cand in scored_candidates[:4]:
+                cid = str(cand.get("id") or "").strip()
+                cand_dur = float(cand.get("duration_sec") or 0.0)
+                if not cand_dur and cand.get("duration_ms"):
+                    cand_dur = float(cand.get("duration_ms") or 0.0) / 1000.0
+                if cand_dur <= 20 and hasattr(fb_client, "get_song_detail"):
+                    try:
+                        c_details = await asyncio.wait_for(fb_client.get_song_detail([cid]), timeout=3.0)
+                        if c_details:
+                            cand_dur = float(c_details[0].get("duration_sec") or 0.0)
+                            if not cand_dur and c_details[0].get("duration_ms"):
+                                cand_dur = float(c_details[0].get("duration_ms") or 0.0) / 1000.0
+                    except Exception:
+                        pass
+                dur_diff = abs(target_dur - cand_dur) if (target_dur > 20 and cand_dur > 20) else None
+                try:
+                    fb_lrc = await asyncio.wait_for(fb_client.get_lyrics(cid), timeout=6.0)
+                except Exception:
+                    continue
+                fb_lines = (fb_lrc or {}).get("lines") or []
+                if len(fb_lines) < 3:
+                    continue
+
+                # 过滤候选词最后一行超出目标歌曲总时长过多的异常错位版本
+                if target_dur > 20:
+                    last_line_sec = max(float(ln.get("time_sec") or 0.0) for ln in fb_lines if isinstance(ln, dict))
+                    if last_line_sec > target_dur + 3.0 and not base_lines:
+                        continue
+
+                # 若原平台已有逐行歌词：校验文本重叠度、时长一致性与时间轴拟合离散度，拒绝不同编曲/版本
+                offset_sec = 0.0
+                mad_sec = 0.0
+                if base_lines:
+                    offset_sec, matched_cnt, mad_sec = self._estimate_lyric_alignment_offset(base_lines, fb_lines)
+                    min_needed = min(3, max(1, len(base_lines) // 4))
+                    if matched_cnt < min_needed:
+                        continue
+                    # 去全局偏移后若各行离散误差中位数仍 > 1.2s，说明拍速或间奏结构不一致，不硬贴逐字
+                    if mad_sec > 1.2:
+                        continue
+                    # 时长差超过 5s 且时间轴又有明显离散时，放弃跨平台替换，宁可保留原平台准确逐行
+                    if dur_diff is not None and dur_diff > 5.0 and mad_sec > 0.45:
+                        continue
+                    adjusted = self._align_word_lines_to_base_lines(base_lines, fb_lrc, offset_sec)
+                else:
+                    # 原平台无歌词兜底时，严格限制时长差异（<= 3.5s）避免抓到前奏/尾奏差异过大的异版导致全曲偏移
+                    if dur_diff is not None and dur_diff > 3.5:
+                        continue
+                    adjusted = self._shift_lyrics_timing(fb_lrc, offset_sec)
+
+                normalized = dict(adjusted)
+                normalized["song_id"] = sid
+                normalized["lyric_source"] = fallback_plat
+                normalized["lyric_source_song_id"] = cid
+                if dur_diff is not None:
+                    normalized["lyric_duration_diff_sec"] = round(dur_diff, 2)
+                if base_lines:
+                    normalized["lyric_align_offset_sec"] = round(offset_sec, 3)
+                    normalized["lyric_align_mad_sec"] = round(mad_sec, 3)
+
+                # 综合排序分：候选匹配分 + 时长贴合度 + 逐字覆盖率 - 离散误差惩罚
+                rank_score = sc
+                if dur_diff is not None:
+                    rank_score -= dur_diff * 4.5
+                if base_lines:
+                    rank_score -= mad_sec * 18.0
+                if self._lyrics_has_word_timing(normalized):
+                    coverage = self._estimate_word_timing_coverage(normalized)
+                    rank_score += coverage * 20.0
+                    if word_best is None or rank_score > word_best[0]:
+                        word_best = (rank_score, normalized)
+                    # 若当前已是极佳匹配（时长贴合且逐字完整、离散度低），直接早停，避免多余请求
+                    if (
+                        (dur_diff is None or dur_diff <= 1.5)
+                        and (not base_lines or mad_sec <= 0.2)
+                        and coverage >= 0.7
+                    ):
+                        break
+                elif not base_lines:
+                    if line_best is None or rank_score > line_best[0]:
+                        line_best = (rank_score, normalized)
+            return word_best, line_best
+
+        try:
+            qq_res, ne_res = await asyncio.gather(
+                _probe_platform("qq"),
+                _probe_platform("netease"),
+                return_exceptions=True,
+            )
+            for res in (qq_res, ne_res):
+                if isinstance(res, Exception) or not isinstance(res, tuple):
+                    continue
+                w_hit, l_hit = res
+                if w_hit is not None and w_hit[0] > best_word_rank:
+                    best_word_rank, best_word_payload = w_hit
+                if l_hit is not None and l_hit[0] > best_line_rank:
+                    best_line_rank, best_line_payload = l_hit
+        except Exception as exc:
+            logger.debug(f"[MusicTogether] Apple Music 跨平台补词失败({sid}): {exc}")
+
+        final_lyrics = best_word_payload or (best_line_payload if not base_lines else None) or base_lyrics
+        if len(self._cross_lyric_cache) > 160:
+            self._cross_lyric_cache.clear()
+        self._cross_lyric_cache[cache_key] = final_lyrics
+        return final_lyrics
+
     async def _prepare_current_track_assets(self) -> None:
+        self._invalidate_next_preload_plan()
+        self._reset_client_progress_tracking()
         if 0 <= self.current_index < len(self.queue):
             prefetch = [
                 i
@@ -1350,26 +2242,58 @@ class MusicRoomService:
         sid = str(track.get("id") or "")
         if not sid:
             return
+        track_plat = normalize_platform(track.get("platform"), default=self.platform)
+        client = self.get_client(track_plat)
         # 播放前顺手检测链接解析插件是否刷新了保活 Cookie
-        self.sync_cookies_from_link_parser(platform=self.platform)
+        self.sync_cookies_from_link_parser(platform=track_plat)
         # 若曲目携带 media_mid，同步预热到 QQ 客户端缓存，避免二次查详情
-        if self.platform == "qq" and isinstance(self.client, QQMusicClient) and sid not in self.client._track_detail_cache:
-            self.client._track_detail_cache[sid] = dict(track)
+        if track_plat == "qq" and isinstance(client, QQMusicClient) and sid not in client._track_detail_cache:
+            client._track_detail_cache[sid] = dict(track)
 
         if not self.duration_sec and track.get("duration_sec"):
             self.duration_sec = float(track.get("duration_sec") or 0.0)
-        lyrics_task = self.client.get_lyrics(sid)
-        url_task = self.client.get_song_url(sid, level=self.default_quality)
+
+        # 若客户端本地播放（跳过服务器音频流），可直接在 track 元数据里携带本地歌词；否则仍按常规拉取在线歌词与音源元信息
+        inline_lyrics = track.get("_local_lyrics")
+        req_quality = self.platform_qualities.get(track_plat, self.default_quality)
+        if track.get("local_only"):
+            if isinstance(inline_lyrics, dict) and (inline_lyrics.get("lines") or inline_lyrics.get("instrumental")):
+                self.current_lyrics = inline_lyrics
+            else:
+                try:
+                    self.current_lyrics = await self.get_enhanced_lyrics(track_plat, sid, track=track)
+                except Exception:
+                    self.current_lyrics = {"song_id": sid, "lines": [], "instrumental": False}
+            lv_label = str(track.get("quality_label") or track.get("level_label") or "设备本地")
+            self.current_stream_meta = {
+                "song_id": sid,
+                "platform": track_plat,
+                "ok": True,
+                "error": "",
+                "requested_level": req_quality,
+                "level": str(track.get("level") or ""),
+                "level_label": lv_label,
+                "downgraded": False,
+                "br": int(track.get("br") or 0),
+                "is_trial": False,
+                "type": str(track.get("type") or "audio"),
+                "mime_type": str(track.get("mime_type") or "audio/mpeg"),
+                "from_device_local": True,
+            }
+            return
+
+        lyrics_task = self.get_enhanced_lyrics(track_plat, sid, track=track)
+        url_task = client.get_song_url(sid, level=req_quality)
         lyrics, stream_info = await asyncio.gather(lyrics_task, url_task)
         if stream_info.get("cookie_refreshed"):
-            self.persist_refreshed_platform_cookie(self.platform)
+            self.persist_refreshed_platform_cookie(track_plat)
         self.current_lyrics = lyrics
         self.current_stream_meta = {
             "song_id": sid,
-            "platform": self.platform,
+            "platform": track_plat,
             "ok": bool(stream_info.get("ok", True)),
             "error": str(stream_info.get("error") or ""),
-            "requested_level": stream_info.get("requested_level", self.default_quality),
+            "requested_level": stream_info.get("requested_level", req_quality),
             "level": stream_info.get("level", ""),
             "level_label": stream_info.get("level_label", ""),
             "downgraded": bool(stream_info.get("downgraded", False)),
@@ -1452,6 +2376,7 @@ class MusicRoomService:
             self.current_index = start_idx
             self._queue_version += 1
             self.is_playing = True
+            self.paused_at = 0.0
             self.position_sec = 0.0
             cur_track = self.queue[self.current_index]
             self.duration_sec = float(cur_track.get("duration_sec") or 0.0)
@@ -1488,6 +2413,7 @@ class MusicRoomService:
         note: str = "",
         replace_queue: bool = False,
         extra_tracks: list[dict[str, Any]] | None = None,
+        preserve_platform: bool = False,
     ) -> dict[str, Any]:
         async with self._lock:
             sid = str(track.get("id") or "").strip()
@@ -1495,24 +2421,40 @@ class MusicRoomService:
                 return {"ok": False, "error": "曲目缺少有效 ID"}
 
             track = dict(track)
-            track["platform"] = self.platform
+            if preserve_platform and track.get("platform"):
+                track["platform"] = normalize_platform(track.get("platform"), default=self.platform)
+            else:
+                track["platform"] = self.platform
 
+            def _track_key(item: dict[str, Any]) -> tuple[str, str]:
+                return (
+                    normalize_platform(item.get("platform"), default=self.platform),
+                    str(item.get("id") or ""),
+                )
+
+            cur_key = _track_key(track)
             if replace_queue:
                 new_q = [track]
                 if extra_tracks:
-                    seen = {sid}
+                    seen = {cur_key}
                     for item in extra_tracks:
                         tid = str(item.get("id") or "")
-                        if tid and tid not in seen:
-                            seen.add(tid)
-                            copy_item = dict(item)
+                        if not tid:
+                            continue
+                        copy_item = dict(item)
+                        if preserve_platform and copy_item.get("platform"):
+                            copy_item["platform"] = normalize_platform(copy_item.get("platform"), default=self.platform)
+                        else:
                             copy_item["platform"] = self.platform
+                        ikey = _track_key(copy_item)
+                        if ikey not in seen:
+                            seen.add(ikey)
                             new_q.append(copy_item)
                 self.queue = new_q[: self.MAX_QUEUE_SIZE]
                 self.current_index = 0
                 self._queue_version += 1
             else:
-                existing_idx = next((i for i, t in enumerate(self.queue) if str(t.get("id")) == sid), -1)
+                existing_idx = next((i for i, t in enumerate(self.queue) if _track_key(t) == cur_key), -1)
                 if existing_idx >= 0:
                     self.current_index = existing_idx
                     self.queue[existing_idx] = track
@@ -1522,14 +2464,20 @@ class MusicRoomService:
                     self.current_index = insert_pos
                     self._queue_version += 1
                 if extra_tracks:
-                    seen = {str(t.get("id")) for t in self.queue}
+                    seen = {_track_key(t) for t in self.queue}
                     added_extra = False
                     for item in extra_tracks:
                         tid = str(item.get("id") or "")
-                        if tid and tid not in seen:
-                            seen.add(tid)
-                            copy_item = dict(item)
+                        if not tid:
+                            continue
+                        copy_item = dict(item)
+                        if preserve_platform and copy_item.get("platform"):
+                            copy_item["platform"] = normalize_platform(copy_item.get("platform"), default=self.platform)
+                        else:
                             copy_item["platform"] = self.platform
+                        ikey = _track_key(copy_item)
+                        if ikey not in seen:
+                            seen.add(ikey)
                             self.queue.append(copy_item)
                             added_extra = True
                     if added_extra:
@@ -1537,6 +2485,7 @@ class MusicRoomService:
                 self.queue = self.queue[: self.MAX_QUEUE_SIZE]
 
             self.is_playing = True
+            self.paused_at = 0.0
             self.position_sec = 0.0
             self.duration_sec = float(track.get("duration_sec") or 0.0)
             self.position_updated_at = time.time()
@@ -1567,6 +2516,7 @@ class MusicRoomService:
                 await self._hydrate_queue_indices([index])
             track = self.queue[index]
             self.is_playing = True
+            self.paused_at = 0.0
             self.position_sec = 0.0
             self.duration_sec = float(track.get("duration_sec") or 0.0)
             self.position_updated_at = time.time()
@@ -1592,19 +2542,32 @@ class MusicRoomService:
         *,
         play_next: bool = False,
         actor: str = "用户",
+        preserve_platform: bool = False,
     ) -> dict[str, Any]:
         added = 0
         auto_started = False
         async with self._lock:
-            seen = {str(t.get("id")) for t in self.queue}
+            def _tkey(item: dict[str, Any]) -> tuple[str, str]:
+                return (
+                    normalize_platform(item.get("platform"), default=self.platform),
+                    str(item.get("id") or ""),
+                )
+
+            seen = {_tkey(t) for t in self.queue}
             insert_at = self.current_index + 1 if (play_next and 0 <= self.current_index < len(self.queue)) else len(self.queue)
             for item in tracks:
                 tid = str(item.get("id") or "")
-                if not tid or tid in seen:
+                if not tid:
                     continue
-                seen.add(tid)
                 copy_item = dict(item)
-                copy_item["platform"] = self.platform
+                if preserve_platform and copy_item.get("platform"):
+                    copy_item["platform"] = normalize_platform(copy_item.get("platform"), default=self.platform)
+                else:
+                    copy_item["platform"] = self.platform
+                key = _tkey(copy_item)
+                if key in seen:
+                    continue
+                seen.add(key)
                 self.queue.insert(insert_at, copy_item)
                 insert_at += 1
                 added += 1
@@ -1614,6 +2577,7 @@ class MusicRoomService:
             if self.current_index < 0 and self.queue:
                 self.current_index = 0
                 self.is_playing = True
+                self.paused_at = 0.0
                 self.position_sec = 0.0
                 self.duration_sec = float(self.queue[0].get("duration_sec") or 0.0)
                 self.position_updated_at = time.time()
@@ -1655,6 +2619,7 @@ class MusicRoomService:
             if not self.queue:
                 self.current_index = -1
                 self.is_playing = False
+                self.paused_at = time.time()
                 self.position_sec = 0.0
                 self.duration_sec = 0.0
                 self.current_lyrics = {"song_id": "", "lines": [], "instrumental": False}
@@ -1691,6 +2656,7 @@ class MusicRoomService:
                 self.queue = []
                 self.current_index = -1
                 self.is_playing = False
+                self.paused_at = time.time()
                 self.position_sec = 0.0
                 self.duration_sec = 0.0
                 self.current_lyrics = {"song_id": "", "lines": [], "instrumental": False}
@@ -1721,9 +2687,17 @@ class MusicRoomService:
                 await self._prepare_current_track_assets()
             else:
                 self.position_sec = self.estimated_position_sec()
+            now_ts = time.time()
+            was_playing = self.is_playing
             self.is_playing = bool(playing)
-            self.position_updated_at = time.time()
-            self.last_activity_at = time.time()
+            if self.is_playing:
+                self.paused_at = 0.0
+                self._client_buffering = False
+                self._client_buffering_since = 0.0
+            elif was_playing or not self.paused_at:
+                self.paused_at = now_ts
+            self.position_updated_at = now_ts
+            self.last_activity_at = now_ts
             self.last_action_by = actor
             cur_name = str((self.current_track or {}).get("name") or "")
             if playing:
@@ -1747,6 +2721,8 @@ class MusicRoomService:
                 pos = min(pos, dur)
             self.position_sec = round(pos, 2)
             self.position_updated_at = time.time()
+            self._client_buffering = False
+            self._client_buffering_since = 0.0
             self.last_activity_at = time.time()
             self.last_action_by = actor
             self.last_action_note = f"{actor}把进度调到了 {format_mmss(pos)}"
@@ -1773,9 +2749,11 @@ class MusicRoomService:
             mode_labels = {"sequence": "列表顺序", "repeat_one": "单曲循环", "shuffle": "随机播放"}
             if play_mode in ("sequence", "repeat_one", "shuffle") and play_mode != self.play_mode:
                 self.play_mode = play_mode
+                self._invalidate_next_preload_plan()
                 changed_notes.append(f"播放模式改为{mode_labels.get(play_mode, play_mode)}")
             if auto_recommend is not None and bool(auto_recommend) != self.auto_recommend:
                 self.auto_recommend = bool(auto_recommend)
+                self._invalidate_next_preload_plan()
                 changed_notes.append(f"{'开启' if self.auto_recommend else '关闭'}了自动推荐续播")
             if recommend_source in ("auto", "simi", "fm", "daily") and recommend_source != self.recommend_source:
                 self.recommend_source = recommend_source
@@ -1838,24 +2816,57 @@ class MusicRoomService:
         is_playing: bool | None = None,
         song_id: str | None = None,
         platform: str | None = None,
+        buffering: bool | None = None,
     ) -> None:
-        """接收前端网页定时上报的真实播放进度。"""
+        """接收前端网页定时上报的真实播放进度与缓冲状态。"""
         async with self._lock:
-            if platform and normalize_platform(platform, default=self.platform) != self.platform:
-                return
             cur = self.current_track
+            cur_plat = normalize_platform((cur or {}).get("platform"), default=self.platform)
+            if platform:
+                req_plat = normalize_platform(platform, default=self.platform)
+                if req_plat != self.platform and req_plat != cur_plat:
+                    return
             if song_id and cur and str(cur.get("id")) != str(song_id):
                 return
+            now_ts = time.time()
             if position_sec is not None:
                 self.position_sec = max(0.0, round(float(position_sec), 2))
-                self.position_updated_at = time.time()
+                self.position_updated_at = now_ts
             if duration_sec is not None and float(duration_sec) > 0:
                 self.duration_sec = round(float(duration_sec), 2)
                 if cur and not cur.get("duration_sec"):
                     cur["duration_sec"] = self.duration_sec
+            if buffering is not None:
+                self._client_buffering = bool(buffering)
+                if self._client_buffering:
+                    if not self._client_buffering_since:
+                        self._client_buffering_since = now_ts
+                    self.position_updated_at = now_ts
+                else:
+                    self._client_buffering_since = 0.0
+                    self._last_client_progress_at = now_ts
+            elif position_sec is not None and (is_playing is None or bool(is_playing)):
+                self._client_buffering = False
+                self._client_buffering_since = 0.0
+                self._last_client_progress_at = now_ts
             if is_playing is not None:
-                self.is_playing = bool(is_playing)
-            self.last_activity_at = time.time()
+                next_playing = bool(is_playing)
+                was_playing = self.is_playing
+                self.is_playing = next_playing
+                if next_playing:
+                    self.paused_at = 0.0
+                    self.last_activity_at = now_ts
+                elif was_playing:
+                    # 仅在从播放转为暂停的瞬间记录暂停时间与活动时间；持续处于暂停态的心跳不再刷新，避免覆盖真实暂停时间
+                    self.paused_at = now_ts
+                    self.last_activity_at = now_ts
+                    self._save_state()
+                elif not self.paused_at:
+                    self.paused_at = now_ts
+                    self._save_state()
+            elif self.is_playing:
+                self.last_activity_at = now_ts
+        self.schedule_upcoming_preload_if_needed()
 
     # ================= 自动推荐续播 =================
 
@@ -2041,6 +3052,20 @@ class MusicRoomService:
                 self._last_natural_end_key = end_key
                 self._last_natural_end_at = now
 
+            # 优先复用本首临近结束时已经提前锁定的下一首计划（确保 shuffle 预加载与实际切换完全一致）
+            planned = self._next_track_plan
+            planned_valid = (
+                isinstance(planned, dict)
+                and planned.get("platform") == self.platform
+                and planned.get("from_index") == self.current_index
+                and planned.get("from_song_id") == cur_before_id
+                and planned.get("play_mode") == self.play_mode
+                and planned.get("queue_version") == self._queue_version
+                and (not (ended_naturally and self.play_mode == "repeat_one"))
+                and 0 <= int(planned.get("target_index", -1)) < len(self.queue)
+                and str(self.queue[int(planned["target_index"])].get("id") or "") == str(planned.get("target_id") or "")
+            )
+
             if not self.queue:
                 if self.auto_recommend:
                     rec = await self._fetch_auto_recommend_batch(limit=8)
@@ -2053,6 +3078,8 @@ class MusicRoomService:
                     return {"ok": False, "error": "播放列表为空"}
             elif ended_naturally and self.play_mode == "repeat_one":
                 replayed_same = True
+            elif planned_valid:
+                self.current_index = int(planned["target_index"])
             elif self.play_mode == "shuffle" and len(self.queue) > 1:
                 # 相似漫游 / 自动续播下随机切歌：优先抽本队列里还没听过的歌，全部听过一轮后自动补入新一轮相似/推荐曲
                 recent_set = {str(h.get("id") or "") for h in self.history[: max(len(self.queue), 12)]}
@@ -2115,6 +3142,7 @@ class MusicRoomService:
             if str(track.get("id") or "") == cur_before_id:
                 replayed_same = True
             self.is_playing = True
+            self.paused_at = 0.0
             self.position_sec = 0.0
             self.duration_sec = float(track.get("duration_sec") or 0.0)
             self.position_updated_at = time.time()
@@ -2168,6 +3196,7 @@ class MusicRoomService:
                 await self._hydrate_queue_indices([self.current_index])
             track = self.queue[self.current_index]
             self.is_playing = True
+            self.paused_at = 0.0
             self.position_sec = 0.0
             self.duration_sec = float(track.get("duration_sec") or 0.0)
             self.position_updated_at = time.time()
@@ -2194,15 +3223,28 @@ class MusicRoomService:
         if not track:
             return ""
         now = time.time()
+        pause_ref_ts = self.paused_at or self.last_activity_at
         if not self.is_playing:
             if not inject_when_paused:
                 return ""
-            if self.last_activity_at and (now - self.last_activity_at) > 2700:
+            if pause_ref_ts and (now - pause_ref_ts) > 2700:
                 return ""
 
         pos = self.estimated_position_sec()
         dur = self.effective_duration_sec()
-        status_label = "正在播放" if self.is_playing else "已暂停"
+        paused_time_text = ""
+        paused_datetime_text = ""
+        paused_duration_text = ""
+        if self.is_playing:
+            status_label = "正在播放"
+        else:
+            if pause_ref_ts:
+                paused_time_text = format_paused_time(pause_ref_ts, now=now)
+                paused_datetime_text = format_log_datetime(pause_ref_ts)
+                paused_duration_text = format_duration_ago(max(0.0, now - pause_ref_ts))
+                status_label = f"已暂停（暂停于 {paused_time_text}，已暂停 {paused_duration_text}）"
+            else:
+                status_label = "已暂停"
         lyric_win = self.get_lyric_window(
             pos,
             before=self.lyric_context_before,
@@ -2258,6 +3300,9 @@ class MusicRoomService:
         album = str(track.get("album") or "")
         vars_map = _SafeFormatDict(
             status_label=status_label,
+            paused_at=paused_time_text or "未暂停",
+            paused_at_datetime=paused_datetime_text or "未暂停",
+            paused_duration=paused_duration_text or "0 秒",
             platform=self.platform,
             platform_label=self.platform_label,
             online_clients=len(self._ws_clients),

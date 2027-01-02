@@ -95,6 +95,11 @@
       document.getElementById('cfgBotLogMax').value = String(d.bot_visible_log_max_items ?? 10);
       document.getElementById('cfgLyricBefore').value = String(d.lyric_context_before ?? 2);
       document.getElementById('cfgLyricAfter').value = String(d.lyric_context_after ?? 2);
+      document.getElementById('cfgAudioCacheTtl').value = String(d.audio_cache_ttl_hours ?? 24);
+      document.getElementById('cfgAudioCacheMax').value = String(d.audio_cache_max_files ?? 24);
+      const cacheSt = d.audio_cache_stats || {};
+      const cacheMb = ((cacheSt.total_bytes || 0) / (1024 * 1024)).toFixed(1);
+      document.getElementById('cfgAudioCacheSummary').textContent = `当前音频缓存：${cacheSt.audio_files ?? 0} 首音频 / ${cacheSt.meta_files ?? 0} 个元数据，共约 ${cacheMb} MB`;
       document.getElementById('cfgCustomPrompt').value = d.custom_context_prompt || '';
       window.__mtDefaultPrompt = d.default_context_prompt || '';
       msg.textContent = '已加载最新状态。';
@@ -107,6 +112,17 @@
     if (window.__mtDefaultPrompt) {
       document.getElementById('cfgCustomPrompt').value = window.__mtDefaultPrompt;
       msg.textContent = '已填入默认视角模板，修改后点击保存设置即可生效。';
+    }
+  });
+  document.getElementById('btnClearCache').addEventListener('click', async () => {
+    try {
+      const b = await waitBridge();
+      const res = await b.apiPost('cache_clear', { clear_all: true });
+      const mb = ((res.freed_bytes || 0) / (1024 * 1024)).toFixed(1);
+      msg.textContent = `已清理 ${res.removed_audio || 0} 首音频缓存、${res.removed_meta || 0} 个残留记录，释放 ${mb} MB。`;
+      await load();
+    } catch (e) {
+      msg.textContent = '清理缓存失败：' + (e.message || e);
     }
   });
   document.getElementById('btnSave').addEventListener('click', async () => {
@@ -131,6 +147,8 @@
         bot_visible_log_max_items: parseInt(document.getElementById('cfgBotLogMax').value, 10) || 10,
         lyric_context_before: parseInt(document.getElementById('cfgLyricBefore').value, 10) || 0,
         lyric_context_after: parseInt(document.getElementById('cfgLyricAfter').value, 10) || 0,
+        audio_cache_ttl_hours: parseInt(document.getElementById('cfgAudioCacheTtl').value, 10) || 0,
+        audio_cache_max_files: parseInt(document.getElementById('cfgAudioCacheMax').value, 10) || 0,
         custom_context_prompt: document.getElementById('cfgCustomPrompt').value,
       };
       await b.apiPost('settings', payload);

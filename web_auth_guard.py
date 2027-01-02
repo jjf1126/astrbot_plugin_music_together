@@ -289,6 +289,10 @@ class WebAuthGuard:
         if cookie_val and _verify_session_token(cookie_val, user, pwd, self.realm):
             return True, False
 
+        query_token = request.query_params.get("_mt_token", "")
+        if query_token and _verify_session_token(query_token, user, pwd, self.realm):
+            return True, False
+
         if _check_basic_header(request.headers.get("authorization", ""), user, pwd):
             return True, True
 
@@ -304,6 +308,14 @@ class WebAuthGuard:
         if _check_basic_header(websocket.headers.get("authorization", ""), user, pwd):
             return True
         return False
+
+    def issue_session_token(self, ttl_seconds: int = 86400) -> str:
+        """为已鉴权请求签发带有效期的 URL 凭证（供原生下载器等无法携带 HttpOnly Cookie 的场景使用）。"""
+        enabled, user, pwd = self._active_creds()
+        if not enabled:
+            return ""
+        expires_at = int(time.time()) + max(60, int(ttl_seconds))
+        return _make_session_token(user, pwd, self.realm, expires_at)
 
     def _set_auth_cookie(self, response: Response, username: str, password: str, remember: bool = True) -> None:
         ttl = self.remember_ttl_seconds if remember else 12 * 3600
