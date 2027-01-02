@@ -1900,7 +1900,6 @@
         <div class="modal-title">AI 听歌视角 & 提示词设置</div>
         <div style="display:flex;gap:6px;">
           <button id="btnRefreshPreview" class="mini-btn" type="button">刷新</button>
-          <button id="btnCopyPreview" class="mini-btn" type="button">复制</button>
           <button id="btnClosePreview" class="mini-btn" type="button">关闭</button>
         </div>
       </div>
@@ -6395,14 +6394,6 @@
         await refreshLlmPreview(true);
       } catch (err) {
         showToast('保存设置失败：' + err.message);
-      }
-    });
-    document.getElementById('btnCopyPreview').addEventListener('click', async () => {
-      try {
-        await navigator.clipboard.writeText(previewContent.textContent || '');
-        showToast('已复制当前听歌视角文本');
-      } catch (_) {
-        showToast('复制失败，可直接长按选中文本');
       }
     });
     previewModal.addEventListener('click', (e) => { if (e.target === previewModal) closePreviewModal(); });
